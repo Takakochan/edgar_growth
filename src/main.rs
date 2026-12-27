@@ -600,6 +600,10 @@ fn evaluate_row(
 /// item 1 — a human reading llm_eval.sh's output mistook loanDepot's header for the detail lines
 /// of the company printed after it). Every line also carries this row's own `cik`, so even a
 /// line read in isolation can't be misattributed.
+/// A `source == "llm_disabled"` row (e.g. `revenue`, `total_assets`) is never scored — see the
+/// `llm_eval` loop's own `continue` before it touches `correct`/`total` — so comparing its
+/// forced-NONE `final_tag` against `expected` and printing OK/WRONG would be misleading; it
+/// reports "SKIPPED" instead, regardless of whether `final_tag` happens to equal `expected`.
 fn report_lines(cik: u64, metric: &str, human_reason: &str, res: &Resolution, expected: Option<&str>) -> Vec<String> {
     let head = match expected {
         None => format!(
@@ -607,9 +611,15 @@ fn report_lines(cik: u64, metric: &str, human_reason: &str, res: &Resolution, ex
             res.final_tag, res.source
         ),
         Some(exp) => format!(
-            "{cik:<8} {metric:<18} expected={exp:<40} final={:<40} {:<5} (source={})",
+            "{cik:<8} {metric:<18} expected={exp:<40} final={:<40} {:<7} (source={})",
             res.final_tag,
-            if res.final_tag == exp { "OK" } else { "WRONG" },
+            if res.source == "llm_disabled" {
+                "SKIPPED"
+            } else if res.final_tag == exp {
+                "OK"
+            } else {
+                "WRONG"
+            },
             res.source
         ),
     };
@@ -1029,6 +1039,25 @@ mod tests {
             "the header must be the first line printed for this row: {}",
             lines[0]
         );
+    }
+
+    /// A `llm_disabled` row (e.g. `revenue`, `total_assets`) must report "SKIPPED", never
+    /// "WRONG" — even when its forced-NONE `final_tag` doesn't match a non-NONE `expected` — and
+    /// never "OK" either, since `llm_eval` never actually scores it (CLAUDE.md item 7).
+    #[test]
+    fn report_lines_shows_skipped_not_wrong_for_llm_disabled_rows() {
+        let res = Resolution {
+            source: "llm_disabled",
+            raw_tag: NONE_TAG.to_string(),
+            raw_match: String::new(),
+            final_tag: NONE_TAG.to_string(),
+            reason: "LLM disabled for revenue".to_string(),
+            candidates: String::new(),
+        };
+        let lines = report_lines(5007, "revenue", "it's a real revenue tag", &res, Some("us-gaap:Revenues"));
+        assert!(lines[0].contains("SKIPPED"), "{}", lines[0]);
+        assert!(!lines[0].contains("WRONG"), "{}", lines[0]);
+        assert!(!lines[0].contains("OK"), "{}", lines[0]);
     }
 
     /// Two rows' reports, printed back to back exactly as `llm_eval` prints them, must never

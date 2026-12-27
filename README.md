@@ -74,9 +74,37 @@ K failed`.
 
 ## GitHub Actions setup
 
-1. Repository secrets: `SEC_USER_AGENT` (e.g. `Takako Kunugi you@example.com`) and `NEBIUS_API_KEY`.
-2. Settings → Actions → General → Workflow permissions: **Read and write**.
+`.github/workflows/nightly.yml` runs nightly (and on manual dispatch):
+
+1. Downloads `companyfacts.zip` and `company_tickers.json` from SEC.
+2. Runs `./scripts/loop.sh` (tests, build, ingest the `tests/expected.csv` companies from the
+   committed `tests/fixtures/`, `verify`) — the same gate as the local dev loop, and it builds
+   `target/release/edgar_growth` for the next step. The workflow stops here if it fails.
+3. Runs the real `ingest` against the downloaded data, with `--xbrl-cache data/xbrl_cache`
+   (carried between nightly runs via `actions/cache`, so repeat SEC fetches for stale companies
+   stay rare) and `--llm-limit` from the `llm_limit` workflow-dispatch input (default `1000`,
+   enough for one run to clear the ~650 pending LLM jobs at the time this was last checked).
+4. Writes `ingest`'s per-metric/xbrl/LLM/skip summary to the run's job summary
+   (`$GITHUB_STEP_SUMMARY`).
+5. Commits `tag_map.csv` if it changed, and uploads the exported Parquet files to the
+   `data-latest` release.
+
+Setup:
+
+1. Repository secrets: `SEC_USER_AGENT` (e.g. `Takako Kunugi you@example.com`, used for every
+   SEC request including the XBRL instance-document fetches) and `NEBIUS_API_KEY` (the LLM
+   fallback; CI never sets this for `loop.sh`, only for the real `ingest` step).
+2. Settings → Actions → General → Workflow permissions: **Read and write** (the workflow also
+   declares `permissions: contents: write` itself, to commit `tag_map.csv` and upload release
+   assets).
 3. Run once by hand (Actions → nightly-edgar → Run workflow) with a small `llm_limit`
-   (e.g. 50) and check the log before letting the schedule run.
+   (e.g. 50) and check the log — and the job summary — before letting the schedule run.
 
 Outputs: `tag_map.csv` committed to the repo, Parquet files on the `data-latest` release.
+
+`tests/fixtures/` (companyfacts JSON for the `tests/expected.csv` companies, plus TSM's XBRL
+instance document under `tests/fixtures/xbrl/`) is committed rather than rebuilt in CI — it's
+32 MB, under the 50 MB line for "just commit it". If it ever grows past that, rebuild the
+companyfacts JSON from a freshly-downloaded `data/companyfacts.zip` with
+`REFRESH=1 ./scripts/loop.sh` (the XBRL instance document still needs committing separately —
+`loop.sh`'s own rebuild only covers the companyfacts JSON).

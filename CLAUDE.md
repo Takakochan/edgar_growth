@@ -179,6 +179,30 @@ revenue では LLM を使わない方針（上記「人が確認したこと」�
   (N rows, not scored)」として件数だけ出す。tag_map・優先順リストで決まる行は従来どおり採点する。
   `tests/llm_expected.csv` は変更していない。
 
+`.github/workflows/nightly.yml` を本番用に直した（ユーザー指示、2026-12-27）：
+- SEC からのダウンロード後、実際の ingest の前に `./scripts/loop.sh` を回し、失敗したらそこで
+  止まるようにした（loop.sh が target/release/edgar_growth をビルドするので、別の `cargo build`
+  ステップは削除した）。`tests/fixtures`（companyfacts JSON と TSM の XBRL インスタンス文書）は
+  合計 32MB（50MB 未満）で、もともとコミット済みだったのでそのまま使う。50MB を超えたときのため
+  `REFRESH=1 ./scripts/loop.sh` での作り直し方を README に書いた。
+- `data/xbrl_cache` を `actions/cache` でナイトリー実行間に残し、本番 ingest に
+  `--xbrl-cache data/xbrl_cache`（オンライン取得あり）を付けた。
+- `--llm-limit` の既定値を 2000→1000 に（今の約650件の未解決ジョブが1回で全部入る）。
+  `workflow_dispatch` の `llm_limit` 入力は既にあったのでそのまま使う。
+- ingest の出力を `tee` で `data/ingest.log` に残し、`pass 1:` / `skip reasons:` / xbrl / LLM /
+  asked LLM の行だけ抜き出して `$GITHUB_STEP_SUMMARY` に書く別ステップを足した（`if: always()`）。
+- `metrics.rs` の `total_assets` も `uses_llm: false` に（revenue と同じ扱い、ユーザー指示）。
+  `tag_map.csv` に total_assets の行はもとから無いので、既存データへの影響はなし。
+  `tests/llm_expected.csv` の total_assets 2行（どちらも expected=NONE）は、revenue と同様
+  `llm_disabled` 扱いになり、採点対象から外れる（これは元から外に出す設計のとおり）。
+- `llm-eval` の出力で、`uses_llm: false` な指標（revenue・total_assets）の行は、
+  `report_lines()` で "WRONG"（あるいは偶然一致した "OK"）ではなく常に "SKIPPED" と出すようにした
+  （採点されない行に OK/WRONG を付けるのは誤解を招くため）。
+  `report_lines_shows_skipped_not_wrong_for_llm_disabled_rows` で確認。
+- README の GitHub Actions 節を、新しいステップ順（loop.sh ゲート → ingest → summary →
+  commit/release）と、必要な Secret（`SEC_USER_AGENT`, `NEBIUS_API_KEY`）・権限
+  （Workflow permissions: Read and write、ワークフロー自身の `contents: write`）に合わせて更新。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。

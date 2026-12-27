@@ -8,7 +8,7 @@ on:
     inputs:
       llm_limit:
         description: "Max Nebius calls this run"
-        default: "2000"
+        default: "1000"
 
 permissions:
   contents: write # commit tag_map.csv and upload release assets
@@ -28,6 +28,16 @@ jobs:
       # Bundled DuckDB takes a long time to compile; cache it between runs.
       - uses: Swatinem/rust-cache@v2
 
+      # Carries data/xbrl_cache/{accn}.xml between nightly runs so ingest's SEC fetches for
+      # stale companies (CLAUDE.md item 6b) stay rare instead of re-fetching the same filings
+      # every night. Scoped per workflow so a failed run's partial cache still saves.
+      - uses: actions/cache@v4
+        with:
+          path: data/xbrl_cache
+          key: xbrl-cache-${{ github.run_id }}
+          restore-keys: |
+            xbrl-cache-
+
       - name: Download SEC data
         env:
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }} # e.g. "Takako Kunugi you@example.com"
@@ -41,20 +51,48 @@ jobs:
             https://www.sec.gov/files/company_tickers.json
           ls -lh data
 
-      - name: Build
-        run: cargo build --release
+      # Gate on the same thing a human would run locally before trusting this code: loop.sh
+      # (tests, build, ingest the tests/expected.csv companies, verify). It never touches
+      # NEBIUS_API_KEY or the real tag_map.csv (CLAUDE.md), and builds target/release/edgar_growth
+      # for the real ingest step below — no separate `cargo build` needed.
+      #
+      # tests/fixtures/ (the companyfacts JSON for AAPL/JPM/MSFT/TSM/WMT, plus TSM's XBRL
+      # instance document under tests/fixtures/xbrl/) is committed to the repo rather than
+      # rebuilt here: it's 32 MB, under the 50 MB line we draw for "just commit it". If it ever
+      # grows past that, rebuild it from the freshly-downloaded companyfacts.zip instead:
+      #   REFRESH=1 ./scripts/loop.sh
+      # (that still needs tests/fixtures/xbrl/0001628280-26-025362.xml, TSM's instance document,
+      # committed separately — loop.sh's own rebuild only covers the companyfacts JSON).
+      - name: Dev loop (tests, build, verify against tests/expected.csv)
+        run: ./scripts/loop.sh
 
       - name: Ingest
         env:
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
         run: |
+          mkdir -p data/xbrl_cache
           ./target/release/edgar_growth ingest \
             --zip data/companyfacts.zip \
             --tickers data/company_tickers.json \
             --db data/edgar.duckdb \
             --tag-map tag_map.csv \
             --export out \
-            --llm-limit "${{ github.event.inputs.llm_limit || '2000' }}"
+            --xbrl-cache data/xbrl_cache \
+            --llm-limit "${{ github.event.inputs.llm_limit || '1000' }}" \
+            2>&1 | tee data/ingest.log
+
+      - name: Write ingest summary
+        if: always()
+        run: |
+          {
+            echo "## Ingest summary"
+            echo
+            echo '```'
+            grep -E \
+              '^(pass 1:|skip reasons:|  [0-9]+: |  e\.g\. |  [a-z_]+: asked LLM|xbrl:|LLM:|LLM disabled|asking )' \
+              data/ingest.log || echo "(no summary lines found — see the Ingest step log)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Smoke test
         run: ./target/release/edgar_growth report AAPL --db data/edgar.duckdb --years 3

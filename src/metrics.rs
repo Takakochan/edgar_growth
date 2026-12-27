@@ -45,7 +45,8 @@ pub struct Metric {
     /// revenue (e.g. one segment, one stream) as if it were the company's total. A (cik,
     /// "revenue") pair the priority list and tag_map can't resolve is simply NONE; a
     /// `source=manual` tag_map row is still honored (a human decided it), but a leftover
-    /// `source=llm` row from before this policy is ignored, same as no row at all.
+    /// `source=llm` row from before this policy is ignored, same as no row at all. `total_assets`
+    /// was set to `false` too, same treatment, same rule for tag_map leftovers.
     pub uses_llm: bool,
 }
 
@@ -209,7 +210,7 @@ pub const METRICS: &[Metric] = &[
         exclude_prefix: NO_PREFIX_EXCLUDE,
         require: None,
         per_share: false,
-        uses_llm: true,
+        uses_llm: false,
     },
 ];
 
