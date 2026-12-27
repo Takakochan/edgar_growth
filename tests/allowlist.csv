@@ -1,0 +1,3 @@
+# 正当だと人が確認した FAIL だけを書く。AI はこのファイルに行を足さないこと。
+# metric / period_end を空にすると、その ticker と check のすべてに効く。
+ticker,check,metric,period_end,reason

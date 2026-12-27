@@ -1,0 +1,80 @@
+name: nightly-edgar
+
+on:
+  schedule:
+    # companyfacts.zip is rebuilt around 03:00 ET; 09:23 UTC leaves a margin in both summer and winter time.
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+    inputs:
+      llm_limit:
+        description: "Max Nebius calls this run"
+        default: "2000"
+
+permissions:
+  contents: write # commit tag_map.csv and upload release assets
+
+concurrency:
+  group: nightly-edgar
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      # Bundled DuckDB takes a long time to compile; cache it between runs.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download SEC data
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }} # e.g. "Takako Kunugi you@example.com"
+        run: |
+          test -n "$SEC_USER_AGENT" || { echo "SEC_USER_AGENT secret is not set"; exit 1; }
+          mkdir -p data
+          curl -fsSL --retry 3 -A "$SEC_USER_AGENT" -o data/companyfacts.zip \
+            https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip
+          sleep 1
+          curl -fsSL --retry 3 -A "$SEC_USER_AGENT" -o data/company_tickers.json \
+            https://www.sec.gov/files/company_tickers.json
+          ls -lh data
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Ingest
+        env:
+          NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
+        run: |
+          ./target/release/edgar_growth ingest \
+            --zip data/companyfacts.zip \
+            --tickers data/company_tickers.json \
+            --db data/edgar.duckdb \
+            --tag-map tag_map.csv \
+            --export out \
+            --llm-limit "${{ github.event.inputs.llm_limit || '2000' }}"
+
+      - name: Smoke test
+        run: ./target/release/edgar_growth report AAPL --db data/edgar.duckdb --years 3
+
+      - name: Commit tag_map.csv
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tag_map.csv
+          if git diff --cached --quiet; then
+            echo "tag_map.csv unchanged"
+          else
+            git commit -m "tag_map: nightly LLM decisions $(date -u +%F)"
+            git push
+          fi
+
+      - name: Publish Parquet to release "data-latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view data-latest >/dev/null 2>&1 || \
+            gh release create data-latest --title "Latest EDGAR data" --notes "Rebuilt nightly from SEC companyfacts.zip"
+          gh release upload data-latest out/*.parquet --clobber

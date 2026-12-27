@@ -1,0 +1,25 @@
+{
+  "cik": "0000005007",
+  "entityName": "AMERICAN FIDELITY SEPARATE ACCOUNT A",
+  "facts": {
+    "vip": {
+      "AdministrativeExpenseCurrentDollars": {
+        "label": "Administrative Expense, Current, Dollars",
+        "units": {
+          "USD": [
+            {
+              "end": "2026-05-01",
+              "val": 0.5,
+              "accn": "0001193125-26-190146",
+              "fy": null,
+              "fp": null,
+              "form": "N-4",
+              "filed": "2026-04-29",
+              "frame": "CY2026Q1I"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

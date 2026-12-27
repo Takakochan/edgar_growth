@@ -1,0 +1,9 @@
+*.bak
+*.bak2
+data/
+*.duckdb
+*.log
+out/
+out_*/
+target/
+.claude/

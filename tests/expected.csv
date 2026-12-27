@@ -1,0 +1,24 @@
+# 正解の値。人が決算書・決算発表で確かめたものだけを書く。AI はこのファイルを変更しないこと。
+# rel_tol は相対誤差（0.001 = 0.1%）。発表資料が丸めた値（例：$331.8B）のときは誤差を少し広げる。
+# source が「要確認」の行は記憶ベースなので、10-K で確かめたら「要確認」を消す。
+ticker,metric,period_end,value,unit,rel_tol,source
+AAPL,revenue,2026-09-26,478834000000,USD,0.0001,Apple FY26 Q4 press release (total net sales)
+AAPL,revenue,2025-09-27,416161000000,USD,0.0001,Apple FY26 Q4 press release (prior year)
+AAPL,net_income,2024-09-28,93736000000,USD,0.0001,10-K FY2024 要確認
+AAPL,eps_diluted,2024-09-28,6.08,USD/shares,0.005,10-K FY2024 要確認
+MSFT,revenue,2026-06-30,331800000000,USD,0.0005,MSFT FY26 annual report ($331.8B)
+MSFT,operating_income,2026-06-30,155200000000,USD,0.0005,MSFT FY26 Q4 press release ($155.2B)
+MSFT,net_income,2026-06-30,133700000000,USD,0.0005,MSFT FY26 Q4 press release ($133.7B)
+# 売上の定義は未決定。Revenues を優先する案（総収益）で書いてある。純売上にするなら 706410000000 に変える。
+WMT,revenue,2026-01-31,713160000000,USD,0.0005,WMT FY26 earnings (total revenues $713.16B)
+WMT,operating_income,2026-01-31,29820000000,USD,0.0005,WMT FY26 earnings ($29.82B)
+WMT,operating_cash_flow,2026-01-31,41600000000,USD,0.002,WMT FY26 earnings ($41.6B)
+WMT,eps_diluted,2022-01-31,1.62,USD/shares,0.01,10-K FY2024 split-adjusted 要確認
+WMT,eps_diluted,2021-01-31,1.58,USD/shares,0.01,4.75 pre-split / 3 (3-for-1 split Feb 2024)
+JPM,revenue,2023-12-31,158104000000,USD,0.0001,10-K 2023 total net revenue (reported) 要確認
+JPM,net_income,2024-12-31,58471000000,USD,0.0001,10-K 2024 要確認
+JPM,eps_diluted,2024-12-31,19.75,USD/shares,0.005,10-K 2024 要確認
+TSM,revenue,2025-12-31,3809054300000,TWD,0.0001,20-F 2025 XBRL (ifrs-full:RevenueFromContractsWithCustomers)
+TSM,revenue,2024-12-31,2894310000000,TWD,0.0005,20-F 2024 要確認
+TSM,net_income,2025-12-31,1697604000000,TWD,0.0001,20-F 2025 XBRL (IFRS; TIFRS press release is ~1% higher)
+TSM,eps_diluted,2025-12-31,65.47,TWD/shares,0.001,20-F 2025 (IFRS; TIFRS press release 66.25)

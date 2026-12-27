@@ -1,0 +1,202 @@
+# edgar_growth — 開発ループのルール
+
+SEC EDGAR の companyfacts を DuckDB に取り込み、企業の成長性（前年比・5年 CAGR）を比べる Rust のツール。
+構成は README.md を参照。
+
+## 完了の条件
+
+```bash
+./scripts/loop.sh
+```
+
+が **終了コード 0** で終わること。`cargo test` も含めて全部このスクリプトが回す。
+ログは `data/loop.log` に残る。FAIL の行が「何がどうずれたか」を示す。
+
+## 守ること
+
+- `tests/expected.csv` と `tests/allowlist.csv` は**変更しない**。正解やチェックを書き換えて合格させてはいけない。
+  正解が間違っていると思ったら、根拠（どの書類のどの数字か）を添えて人に聞く。
+- `src/verify.rs` のチェックを消したり緩めたりしない。誤検知だと思ったら人に聞く。
+- 1回の変更で直す問題は1つ。直したら毎回 `loop.sh` を回し、FAIL が減ったこと・増えていないことを確かめる。
+- 新しい振る舞いには `src/*.rs` の `#[cfg(test)]` にユニットテストを足す。テスト用の JSON は `tests/` に小さく作る。
+- ループの中では Nebius を呼ばない（`loop.sh` が `NEBIUS_API_KEY` を外している）。
+- `tag_map.csv` を手で書き換えない（ループは `data/tag_map_loop.csv` のコピーを使う）。
+- `data/` はコミットしない。SEC へのアクセスが必要なら、勝手にダウンロードせず人に頼む。
+- SEC へのアクセスは `SEC_USER_AGENT` を使う。別名の環境変数や既定値を作らない。
+- 「人が確認したこと」の節は人だけが書く。AI は書き足さない。
+- 3回試して同じ FAIL が直らないときは、止まって、分かったことと仮説を人に報告する。
+
+## 済んだこと（2026-12-27）
+
+1〜6 はすべて対応済み：単位の選び方、株式分割の補正、符号が変わるときの前年比、
+売上の優先順（Revenues が先頭）、IFRS の RevenueFromContractsWithCustomers、
+companyfacts にない年を XBRL インスタンス文書から補う処理（src/xbrl.rs）。
+
+User-Agent の環境変数も対応済み：`SEC_USER_AGENT` に統一し、`EDGAR_GROWTH_USER_AGENT` と
+連絡先のない既定値は削除。全リクエストが同じ `xbrl::Fetcher`（1秒に10回未満に間隔を空ける）を通り、
+空のときはオンライン取得の前に止まってエラーを出す（`--xbrl-offline` のときは不要）。
+
+ingest が会社を理由も出さずに skip していた件も対応済み：原因は `fy`/`fp` ではなく、companyfacts の
+`cik` フィールドが一部の会社（2026-12-27 の companyfacts.zip で 21,115 社中 6,014 社、うち 2,199 社は
+company_tickers.json に載っている上場企業）で数値ではなく引用符付き文字列（例: `"0000005007"`）に
+なっていたこと。`facts.rs` の `cik` に数値・文字列どちらも受け付ける `deserialize_with` を足して解決。
+あわせて、読めなかった会社を serde のエラー種類ごとに集計し、最初の5件をファイル名・エラー全文付きで、
+上場企業の内訳とともに ingest の最後に出すようにした（`src/main.rs` の `skip_reasons` / `skip_examples` /
+`skipped_listed`）。
+
+Nebius が内訳や「その他」の項目を operating_income として選んでしまう件も対応済み：
+`metrics.rs` の各指標に `exclude`（Nonoperating / Discontinued / DisposalGroup / Dividends を含む、
+および頭が Other のタグ）を足し、`facts::candidates` で外すようにした。外した結果、候補が0件なら
+そもそも LLM に聞かない。`llm.rs` のスキーマを `{"reason": string, "tag": enum}`（reason が先）にし、
+プロンプトに「内訳や『その他』の項目、セグメントの値は選ばない。当てはまらなければ NONE が正しい」と
+明記。`tag_map.csv` に `reason` 列を追加（旧ファイルに無くても `#[serde(default)]` で読める）。
+`tests/llm_expected.csv`（人が決めた正解の5行、AI は行を足していない）と、それだけを本物の
+companyfacts.zip から読んで本物の tag_map.csv を変えずに Nebius に聞く `edgar_growth llm-eval` /
+`scripts/llm_eval.sh` を追加（loop.sh からは呼ばない。Nebius を呼ぶので人が自分で実行する）。
+
+llm_eval.sh が AAR CORP の1件目で止まった件も対応済み：
+- `max_tokens` を 100→400 に、プロンプトで reason を「1文、40語以内」に制限。応答の `finish_reason`
+  が `length`（max_tokens で切れた）のときは、"not JSON" ではなく切れたと分かるエラーを返す。
+- `llm-eval` は1件失敗しても止めず、failed に数えて次へ進み、最後に `accuracy: 正解/件数 (失敗数 failed)` で出す
+  （ingest はもともと1ジョブずつ Ok/Err を見ていたので対応済みだった）。
+- `llm-eval` は ingest と同じ `llm_candidates`（= `facts::candidates(f, m, 20)`）を使い、両者が候補の
+  作り方で食い違わないことをテストで確認（`main.rs` の `llm_candidates_is_facts_candidates_with_cap_20`）。
+  候補が0件の行は Nebius を呼ばず「NONE（候補なし、ルール）」として判定する。
+- `llm-eval` の出力に、各件で実際に LLM へ送った候補一覧を出すようにした（reason の作り話を人が見抜けるように）。
+
+`ingest --dump-jobs <path>` を追加：LLM に聞く予定の（会社, 指標）を全件、LLM を呼ばずに CSV へ書き出す。
+候補は llm_candidates() と同じもの（候補0件の行はそもそも jobs に入らないので書き出されない）。
+列は cik, ticker, company, metric, candidates（候補ごとに taxonomy:tag/label/最新の年次の値/単位/期末、
+候補同士は `|` でつなぐ）。`db::load_tickers` の戻り値を CIK の集合から CIK→ticker の `HashMap` に変更。
+
+新しい20件（18/20）で見つかった「近いものを選ぶ」問題も対応済み：
+- プロンプトに「近いもの・代わりになるものは選ばない。指標そのものでなければ NONE」を追加。
+- スキーマを `{"reason": string, "is_exact": boolean, "tag": enum}` に変更。`is_exact` が false なら
+  `tag` が何であっても effective な答えは NONE にする（`llm::Choice`）。`tag_map.csv` に `is_exact` 列を追加
+  （旧ファイルも `#[serde(default)]` で読める）。
+  - ついでに見つけたバグ：serde_json の既定の `Map` は `BTreeMap`（挿入順を保持しない）なので、
+    スキーマの `properties` は実際には常にアルファベット順で送られていた。`reason` を先に出させる
+    狙いは「reason」「tag」の2つだけのときはアルファベット順とたまたま一致していただけで、
+    保証されていなかった。Cargo.toml で serde_json に `preserve_order` を付けて直した
+    （実際にシリアライズした文字列で `reason, is_exact, tag` の順になることをテストで確認）。
+- `metrics.rs` の候補ルールを追加：operating_cash_flow はタグ名に `cash` を含むものだけ（`require`）、
+  eps_diluted は単位が `.../shares` のものだけ・`InvestmentCompany` で始まるタグを除外
+  （`exclude_prefix`）、revenue は `proceeds`/`payments`/`gainloss`/`gainslosses` を含むタグを除外、
+  operating_income は `noninterestincome` を含むタグを除外（`exclude` に追加）。
+- `llm-eval` の最後に、正解率に加えて precision（タグを答えた件のうち正しかった割合）・recall（正解が
+  タグの件のうち当てた割合）を出すようにした。
+
+`llm-eval` を正解の付いていない問題にも使えるようにした：
+- `--expected <path>` は元々あった（既定は `tests/llm_expected.csv` のまま）。
+- `expected` 列が `?` の行は、LLM には聞くが採点しない。got・match・reason・送った候補だけ出し、
+  accuracy / precision / recall の計算（分母・分子とも）から外す。
+- `--out <path>` を追加：1件ごとの結果（cik, ticker, company, metric, got, match, reason,
+  candidates）を CSV にも書き出す。`--tickers <path>`（company_tickers.json）も追加、無ければ
+  ticker 列は空。`db::load_tickers` から DB を触らない `db::read_ticker_map` を切り出して使っている。
+
+新しい100件（llm_expected.csv が計55件に）で見つかった5件の間違いも対応済み：
+- `ifrs-full:RevenueAndOperatingIncome`（NatWest、UBS が `operating_income` として選んでしまった。
+  名前に反して収益の合計で、営業利益ではない）を `metrics.rs` の `operating_income` の候補から
+  除外（`EXCLUDE_OPERATING_INCOME` に `revenueandoperatingincome` を追加）。`revenue` の優先順
+  リストの最後には足した（一部の銀行が素の revenue タグの代わりにこれを出すときの最後の手段）。
+- `is_exact: bool` を `match: "exact" | "component" | "approximation"` の3択 enum に置き換えた
+  （`llm::Match`）。exact 以外は effective な答えを NONE にする点は前の `is_exact=false` と同じ。
+  component は「指標の一部」（収益の一部、セグメントなど）、approximation は「近いが別の指標」。
+  プロンプトに両方の定義と、特定の種類の収益（`RevenueFrom…`）はそれが会社の唯一の収益だと
+  候補から読み取れる場合だけ exact、という説明を追加（BW LPG、Telefônica Brasil、
+  Banco Santander-Chile のような「収益の一部を収益の合計として選ぶ」間違い対策）。
+  あわせて、継続事業の希薄化後 EPS は eps_diluted として exact という方針（下記）もプロンプトに
+  明記。`tag_map.csv` の `is_exact` 列は `match` に置き換え（古い `is_exact` 列の値は読み捨て、
+  欠けていれば `Approximation` にデフォルトする点も前と同じ）。`tests/llm_expected.csv` は変更
+  していない。
+
+llm_eval.sh の出力で見出しと詳細がずれて見えた件も対応済み：
+- 原因はコードの印字順そのもの：各行で「candidates sent / human reason / llm reason」を
+  見出し（cik, expected, got）より先に print していたため、上から読むと見出しの直後に次の行の
+  詳細が来るように見えていた（CIK 1831631 = loanDepot の下に別の会社の理由が出て見えたのはこれ）。
+  `main.rs` に `report_lines()` を切り出し、見出しを必ず最初に出すよう直し、見出し・詳細のすべての
+  行に cik を入れた。`report_lines_puts_the_header_first_and_tags_every_line_with_its_own_cik` /
+  `report_lines_do_not_bleed_into_the_next_row` で確認。
+- match による判定（exact 以外は NONE）がその行自身の LLM 応答を使っていることは
+  `evaluate_row_uses_this_rows_own_llm_response_when_exact` /
+  `_when_component` で確認した。`llm::Choice` に `raw_tag`（モデルが実際に挙げた tag 名、
+  match に関わらず保持）を追加——以前は tag が exact でないと `tag: None` で生の名前が消えていた。
+- llm-eval を ingest と同じ順（tag_map → 優先順リスト → LLM）に直した：`main.rs` に
+  `evaluate_row()` を切り出し、tag_map にあればそれを使い（`--tag-map`、既定 tag_map.csv、
+  読むだけで書き込まない）、なければ優先順リストで解決できるか試し、どちらも駄目なときだけ
+  候補を作って LLM を呼ぶ。tag_map／優先順リストで決まった行は LLM を呼ばない
+  （`evaluate_row_prefers_tag_map_and_never_calls_llm` /
+  `evaluate_row_falls_back_to_priority_list_before_the_llm` が、呼んだらパニックする
+  クロージャで確認）。`--out` の CSV は `cik, ticker, company, metric, source, raw_tag,
+  raw_match, final, reason, candidates` の列に変更（source は tag_map/priority/rule/llm）。
+- ingest の並列処理（`run_llm`）も確認した：各ワーカーはキューから取った job を自分だけが
+  持ったまま `llm.choose` を呼び、`(job, 結果)` をまとめて push しているので、他のワーカーの
+  結果と混ざる余地はもとから無かった（ずれは見つからず）。この構造を `parallel_map()` という
+  汎用ヘルパーに切り出してテストしやすくし、`parallel_map_never_pairs_a_result_with_the_wrong_item`
+  で、ワーカーごとに待ち時間を変えてわざと順序を崩した上でペアがずれないことを確認した。
+  `tests/llm_expected.csv` は変更していない。
+
+llm_eval で7件間違えた件（候補が1つの4件が、reason で否定しながら match=exact を選んでいた）も対応済み：
+- `--show-request` を llm-eval に追加：最初に LLM へ聞く行で、実際に送る JSON リクエストをそのまま
+  表示し、`tag` の enum に `"NONE"` が入っているかも出す（`build_request` は候補IDに加えて常に
+  `NONE` を押し込んでいるので、確認の結果は「入っている」。戻す必要はなかった）。
+- `match` の enum に `"none"`（候補のどれも、指標ではなく・一部でもなく・近い指標でもない）を追加
+  （`llm::Match::None_`、順番は変わらず reason → match → tag）。none も component/approximation と
+  同じく effective な答えは NONE にする。プロンプトに「reason で『〜ではない』『別の指標』と
+  書いたなら match は none にする。候補が1つでも、それだけの理由で exact や component を選んでは
+  いけない」と明記（候補1件の4社が、reason で正しく否定していたのに唯一の候補を exact にしていた
+  件への対策）。`match` 列が無い・読めない古い行は従来通り `Approximation` にデフォルトする
+  （none がデフォルトだと「人が確認したこと」の「LLM のタグは承認なしで使う」方針に反して
+  安全側に倒しすぎる、という理由ではなく、後方互換のため——none は新しい積極的な分類であって、
+  デフォルトの受け皿ではない）。
+- その行自身の LLM 応答の `match` を使っている点（`evaluate_row` 経由、並列時も含む）は前回すでに
+  `evaluate_row_uses_this_rows_own_llm_response_when_exact` / `_when_component` で確認済みだった
+  ので変更なし。`parse_choice_treats_none_tag_as_none` を追加して `none` も同様に確認した。
+- `metrics.rs` の優先順リストに追加：revenue は `Revenues` の直後に `RevenuesNetOfInterestExpense`
+  （Banco Santander-Chile 対策。`tests/sample_bank.json` で優先順リストから直接解決されることを
+  `revenue_resolves_revenuesnetofinterestexpense_via_priority_list` で確認）。eps_diluted は
+  既存の3タグの後に、純利益ベースを先・継続事業ベースを後の順で
+  `NetIncomeLossNetOfTaxPerOutstandingLimitedPartnershipUnitDiluted`、
+  `IncomeLossFromContinuingOperationsPerDilutedShare`、
+  `DilutedEarningsLossPerShareFromContinuingOperations`（ifrs-full）、
+  `IncomeLossFromContinuingOperationsNetOfTaxPerOutstandingLimitedPartnershipUnitDiluted` を追加。
+  `tests/llm_expected.csv` は変更していない。
+
+revenue では LLM を使わない方針（上記「人が確認したこと」）も対応済み：
+- `metrics::Metric` に `uses_llm: bool` を追加。`revenue` だけ `false`、他の指標は `true`。
+- `ingest`：各 (cik, metric) で、tag_map の行は「その指標が LLM を使う」か「`source=manual`」の
+  どちらかでなければ無視する（leftover の `source=llm` の revenue 行はこれで無視される）。
+  優先順リストでも決まらず、指標が `uses_llm: false` なら、候補を作らず・LLM を呼ばず NONE に
+  数える（`llm_disabled_none`）。`uses_llm: true` の指標は従来どおり候補を作り、空でなければ
+  jobs に積む（`asked_llm`）。どちらのカウントも `--dump-jobs` のときも含め ingest の最後に
+  指標ごとへ出す（`print_llm_stats` / `llm_stats_lines`、0件の指標は出さない）。
+- `llm-eval`：`evaluate_row` に同じ tag_map フィルタを適用。優先順リストでも決まらず
+  `uses_llm: false` なら `source: "llm_disabled"` を返し、`ask_llm` は呼ばない
+  （`evaluate_row_never_asks_the_llm_about_revenue` / `_still_honors_a_manual_tag_map_row_for_revenue`
+  / `_ignores_a_leftover_llm_sourced_tag_map_row_for_revenue`）。llm-eval 本体は `source ==
+  "llm_disabled"` の行を accuracy/precision/recall の分母からも完全に除外し（`?` 行と同じ
+  「failed でも scored でもない」scope ）、最後に指標ごと「skipped: LLM disabled for revenue
+  (N rows, not scored)」として件数だけ出す。tag_map・優先順リストで決まる行は従来どおり採点する。
+  `tests/llm_expected.csv` は変更していない。
+
+人が確認したこと：
+- TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
+  expected.csv の TSM の正解は 20-F の値で書く。
+- AAPL の 2007〜2008 年の営業利益は、2010-01 の 10-K/A で修正された値が正しく使われている。
+- XBRL のオンライン取得：SEC から取得・キャッシュ・SEC_USER_AGENT なしで止まる、の3つを TSM で確認（2026-12-27）。
+- 方針（2026-12-27 決定）：継続事業の希薄化後 EPS（IncomeLossFromContinuingOperationsPerDilutedShare 等）は eps_diluted として認める。
+- 方針（2026-12-27 決定）：LLM が選んだタグは人の承認なしでそのまま使う。間違いに気づいたら tag_map.csv を source=manual で直す。
+- 方針（2026-12-27 決定）：revenue では LLM を使わない。優先順リストで決まらなければデータなし（NONE）。
+  理由：使っていない100件で、LLM が選んだ revenue 6件のうち正しいのは多くて2件。特定の種類の収益を合計として選ぶ間違いが続いた。
+- big_yoy の WARN 15件は、実際の業績の動き（税制改正、買収損失、金融危機など）。
+
+## いま分かっている問題
+
+なし（2026-12-27 時点）
+
+## まだ試していないこと（人がやる）
+
+
+- Nebius を本物で呼ぶ（この5社では LLM が一度も呼ばれていない）
+- 全社分の取り込み（時間、stale_data に当たる会社の数、XBRL 補完の件数）
+- GitHub Actions での実行
