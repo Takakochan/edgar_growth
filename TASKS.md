@@ -82,7 +82,7 @@
 - [x] Q4：quarterly.parquet を書き出す（1社 20 四半期まで）。upload_r2.sh の対象に入っていることを確かめる。
 - [x] Q5：画面に「通期／四半期／TTM」の切り替えを足す。URL にも残す。外国企業では注記を出す。site/queries.js の新しい SQL は test_site_queries.py でも試す。
 - [x] Q6 ⏸人の確認待ち：src/verify.rs に四半期の不変条件のチェックを足す（全社の nightly で回る）。書くだけでコミットしない。差分を報告して止まる。
-- [ ] Q7：README と CLAUDE.md の「済んだこと」を更新する。
+- [x] Q7：README と CLAUDE.md の「済んだこと」を更新する。
 
 ### 四半期：全社データでの FAIL を直す（人が書いた計画と合格基準）
 
