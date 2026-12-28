@@ -246,6 +246,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
     {
         let mut facts_app = conn.appender("facts_stage")?;
         let mut comp_app = conn.appender("companies")?;
+        let mut quarterly_app = conn.appender("quarterly")?;
         let names: Vec<String> = archive.file_names().filter_map(|r| r.ok().map(|c| c.into_owned())).collect();
         for name in names.iter().filter(|n| n.ends_with(".json")) {
             if a.limit.is_some_and(|l| companies >= l) {
@@ -316,6 +317,16 @@ fn ingest(a: IngestArgs) -> Result<()> {
                 sic, sic_description, exchange, tickers.get(&cik)
             ])?;
 
+            // 20-F filers (foreign private issuers) never file a 10-Q, so they get no quarterly
+            // rows at all (CLAUDE.md policy, TASKS.md Q4).
+            let is_20f = la.form.as_deref().is_some_and(|form| form.starts_with("20-F"));
+            for row in quarterly::build_company_quarters(&f, is_20f) {
+                quarterly_app.append_row(params![
+                    cik as i64, row.metric, row.period_start.to_string(), row.period_end.to_string(),
+                    row.fiscal_quarter as i32, row.value, row.unit, row.yoy, row.ttm
+                ])?;
+            }
+
             for (mi, m) in METRICS.iter().enumerate() {
                 // A tag_map row only counts if the metric still uses the LLM, or the row is a
                 // human's `source=manual` override — a leftover `source=llm` row for a metric
@@ -347,6 +358,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
         }
         facts_app.flush()?;
         comp_app.flush()?;
+        quarterly_app.flush()?;
     }
     eprintln!(
         "pass 1: {companies} companies, {points} annual values, {skipped} skipped ({skipped_listed} of them listed), {} unresolved (company, metric) pairs",

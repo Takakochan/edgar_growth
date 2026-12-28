@@ -22,7 +22,10 @@ pub fn create(path: &Path) -> Result<Connection> {
          CREATE TABLE tickers (ticker VARCHAR, cik BIGINT, title VARCHAR);
          CREATE TABLE facts_stage (
              cik BIGINT, metric VARCHAR, period_end VARCHAR, value DOUBLE, unit VARCHAR,
-             taxonomy VARCHAR, tag VARCHAR, filed VARCHAR, accn VARCHAR, source VARCHAR);",
+             taxonomy VARCHAR, tag VARCHAR, filed VARCHAR, accn VARCHAR, source VARCHAR);
+         CREATE TABLE quarterly (
+             cik BIGINT, metric VARCHAR, period_start DATE, period_end DATE,
+             fiscal_quarter SMALLINT, value DOUBLE, unit VARCHAR, yoy DOUBLE, ttm DOUBLE);",
     )?;
     Ok(conn)
 }
@@ -207,7 +210,8 @@ pub fn export_parquet(conn: &Connection, dir: &Path) -> Result<()> {
          COPY (SELECT c.primary_ticker AS ticker, c.cik, c.name, c.sic, c.sic_description, c.exchange FROM companies c
                ORDER BY c.cik) TO '{d}/companies.parquet' (FORMAT PARQUET);
          COPY (SELECT ticker, cik FROM tickers ORDER BY cik, ticker) TO '{d}/tickers.parquet' (FORMAT PARQUET);
-         COPY (SELECT * FROM peers ORDER BY cik, rank) TO '{d}/peers.parquet' (FORMAT PARQUET);"
+         COPY (SELECT * FROM peers ORDER BY cik, rank) TO '{d}/peers.parquet' (FORMAT PARQUET);
+         COPY (SELECT * FROM quarterly ORDER BY cik, metric, period_end) TO '{d}/quarterly.parquet' (FORMAT PARQUET);"
     ))?;
     Ok(())
 }

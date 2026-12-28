@@ -214,7 +214,6 @@ pub const METRICS: &[Metric] = &[
     },
 ];
 
-#[cfg(test)]
 pub fn by_key(key: &str) -> Option<&'static Metric> {
     METRICS.iter().find(|m| m.key == key)
 }

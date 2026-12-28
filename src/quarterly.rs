@@ -10,7 +10,7 @@
 //! recent split once this runs against the real, full dataset.
 
 use crate::facts::{self, concept, CompanyFacts, Concept, Fact, Obs};
-use crate::metrics::Metric;
+use crate::metrics::{self, Kind, Metric};
 use chrono::NaiveDate;
 use std::collections::BTreeMap;
 
@@ -222,6 +222,22 @@ pub fn ttm_and_yoy(quarters: &[(NaiveDate, Option<f64>)], per_share: bool) -> Ve
 /// verify Q1.start lines up with it — but a contiguous chain landing just before the annual
 /// end is already a strong enough signal on its own: three unrelated quarters chaining
 /// end-to-start *and* landing in that exact window by coincidence is not a realistic risk.
+/// Chain-matches one quarter's start against another's end within a few days' tolerance: real
+/// SEC data sometimes reports adjacent quarters' boundaries a day or two apart (52/53-week
+/// fiscal calendars, or a restatement shifting one filing's exact date but not another's) — an
+/// exact match is too strict and silently drops otherwise-good chains (found integrating Q4
+/// against AAPL's real fixture: FY2025 Q3 ends 2025-06-28, but the next filed quarter *starts*
+/// 2025-03-30, one day after the quarter before it actually ended, 2025-03-29). Picks the
+/// nearest end within 5 days — well under the ~90-day gap between distinct quarters, so there's
+/// no risk of matching the wrong one.
+fn nearby_end<'a, T>(by_end: &BTreeMap<NaiveDate, &'a T>, target: NaiveDate) -> Option<&'a T> {
+    const TOL: i64 = 5;
+    by_end
+        .range(target - chrono::Duration::days(TOL)..=target + chrono::Duration::days(TOL))
+        .min_by_key(|&(&end, _)| (end - target).num_days().abs())
+        .map(|(_, &q)| q)
+}
+
 pub fn derive_q4(quarters: &[QuarterPoint], annual: &[facts::Point], metric: &Metric) -> Vec<QuarterPoint> {
     if metric.per_share {
         return Vec::new();
@@ -234,8 +250,8 @@ pub fn derive_q4(quarters: &[QuarterPoint], annual: &[facts::Point], metric: &Me
         else {
             continue;
         };
-        let Some(&q2) = by_end.get(&q3.start) else { continue };
-        let Some(&q1) = by_end.get(&q2.start) else { continue };
+        let Some(q2) = nearby_end(&by_end, q3.start) else { continue };
+        let Some(q1) = nearby_end(&by_end, q2.start) else { continue };
         out.push(QuarterPoint {
             start: q3_end,
             end: a.end,
@@ -245,6 +261,27 @@ pub fn derive_q4(quarters: &[QuarterPoint], annual: &[facts::Point], metric: &Me
             filed: a.filed.clone(),
             accn: a.accn.clone(),
         });
+    }
+    out
+}
+
+/// Labels a metric's full Q1-Q4 sequence with each quarter's 1-4 fiscal position (TASKS.md Q4:
+/// building the company's final quarter grid). For every fiscal year `derive_q4` could resolve,
+/// walks the same chain backward from the derived Q4 (by construction, `q4.start == q3.end`,
+/// `q3.start == q2.end`, `q2.start == q1.end`) to recover Q1, Q2 and Q3 too. A fiscal year
+/// without a derivable Q4 contributes no rows at all here — unlabeled, ambiguous quarters are
+/// left out rather than guessed at (same policy as `derive_q4` itself).
+pub fn label_fiscal_quarters(quarters: &[QuarterPoint], annual: &[facts::Point], metric: &Metric) -> Vec<(u8, QuarterPoint)> {
+    let by_end: BTreeMap<NaiveDate, &QuarterPoint> = quarters.iter().map(|q| (q.end, q)).collect();
+    let mut out = Vec::new();
+    for q4 in derive_q4(quarters, annual, metric) {
+        let Some(q3) = nearby_end(&by_end, q4.start) else { continue };
+        let Some(q2) = nearby_end(&by_end, q3.start) else { continue };
+        let Some(q1) = nearby_end(&by_end, q2.start) else { continue };
+        out.push((1, q1.clone()));
+        out.push((2, q2.clone()));
+        out.push((3, q3.clone()));
+        out.push((4, q4));
     }
     out
 }
@@ -347,6 +384,118 @@ pub fn instant_quarterly(facts: &CompanyFacts, metric: &Metric) -> Vec<InstantPo
         }
     }
     merged.into_values().collect()
+}
+
+/// One row of a company's final quarterly table (TASKS.md Q4) — the schema
+/// scripts/test_quarterly.py already assumes: no taxonomy/tag/filed/accn, unlike facts_annual.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuarterlyRow {
+    pub metric: &'static str,
+    pub period_start: NaiveDate,
+    pub period_end: NaiveDate,
+    pub fiscal_quarter: u8,
+    pub value: Option<f64>,
+    pub unit: Option<String>,
+    pub yoy: Option<f64>,
+    pub ttm: Option<f64>,
+}
+
+/// Computes TTM/YoY (Q3) over one metric's own (start, end, fiscal_quarter, value, unit) rows
+/// and attaches them, producing the final QuarterlyRow for each.
+fn attach_ttm_yoy(
+    metric: &'static str,
+    per_share: bool,
+    quarters: Vec<(NaiveDate, NaiveDate, u8, Option<f64>, Option<String>)>,
+) -> Vec<QuarterlyRow> {
+    let series: Vec<(NaiveDate, Option<f64>)> = quarters.iter().map(|&(_, end, _, v, _)| (end, v)).collect();
+    let computed: BTreeMap<NaiveDate, TtmYoy> = ttm_and_yoy(&series, per_share).into_iter().map(|t| (t.end, t)).collect();
+    quarters
+        .into_iter()
+        .map(|(start, end, fiscal_quarter, value, unit)| {
+            let t = computed.get(&end);
+            QuarterlyRow {
+                metric,
+                period_start: start,
+                period_end: end,
+                fiscal_quarter,
+                value,
+                unit,
+                yoy: t.and_then(|t| t.yoy),
+                ttm: t.and_then(|t| t.ttm),
+            }
+        })
+        .collect()
+}
+
+/// Builds one company's full quarterly table (TASKS.md Q4). Each non-per-share Duration metric
+/// (revenue, net_income, operating_income, operating_cash_flow) self-labels its own Q1-Q4 via
+/// extract_quarterly (Q1) + derive_q4/label_fiscal_quarters (Q2). eps_diluted (per-share, no
+/// derivable Q4 of its own) and total_assets (Instant, no quarters of its own at all) can't
+/// self-label, so both borrow period_start/fiscal_quarter from whichever Duration metric
+/// produced the most labeled quarters for this company (the "reference grid"), matched by
+/// period_end — an ending that isn't on the reference grid at all is dropped rather than
+/// guessed at. eps's Q4, never computed, still gets an explicit NULL row for every
+/// reference-grid Q4 ending (quarterly_expected.csv expects that row to exist, with value NULL,
+/// not to be absent). 20-F filers (foreign private issuers, which never file a 10-Q) get no
+/// rows at all (CLAUDE.md policy). At most the most recent 20 quarters are kept per metric
+/// (TASKS.md: "1社あたり直近20四半期") — capped *before* TTM/YoY are computed, so both are
+/// always backed by a value that's actually still in the kept window (scripts/test_quarterly.py
+/// checks every TTM/YoY against the rows that exist, not a company's full history).
+pub fn build_company_quarters(facts: &CompanyFacts, is_20f: bool) -> Vec<QuarterlyRow> {
+    if is_20f {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let mut best_grid: Vec<(NaiveDate, NaiveDate, u8)> = Vec::new();
+
+    for m in metrics::METRICS.iter().filter(|m| m.kind == Kind::Duration && !m.per_share) {
+        let quarters = extract_quarterly(facts, m);
+        let annual = facts::extract_priority(facts, m);
+        let mut labeled = label_fiscal_quarters(&quarters, &annual, m);
+        labeled.sort_by_key(|(_, q)| std::cmp::Reverse(q.end));
+        labeled.truncate(20);
+        if labeled.len() > best_grid.len() {
+            best_grid = labeled.iter().map(|(fq, q)| (q.start, q.end, *fq)).collect();
+        }
+        let plain = labeled.into_iter().map(|(fq, q)| (q.start, q.end, fq, Some(q.value), Some(q.unit))).collect();
+        rows.extend(attach_ttm_yoy(m.key, false, plain));
+    }
+
+    if !best_grid.is_empty() {
+        if let Some(eps) = metrics::by_key("eps_diluted") {
+            let eps_quarters = extract_quarterly(facts, eps);
+            let by_end: BTreeMap<NaiveDate, &QuarterPoint> = eps_quarters.iter().map(|q| (q.end, q)).collect();
+            let plain = best_grid
+                .iter()
+                .filter_map(|&(start, end, fq)| {
+                    if fq == 4 {
+                        Some((start, end, 4, None, None))
+                    } else {
+                        nearby_end(&by_end, end).map(|q| (start, end, fq, Some(q.value), Some(q.unit.clone())))
+                    }
+                })
+                .collect();
+            // "eps", not metrics::Metric's own "eps_diluted" key — matches annual's growth/
+            // summary views by coincidence of naming only; scripts/test_quarterly.py's assumed
+            // schema (and tests/quarterly_expected.csv) calls it "eps". `per_share: true` here
+            // is what suppresses TTM for it (TASKS.md: "TTMのEPSも出さない").
+            rows.extend(attach_ttm_yoy("eps", true, plain));
+        }
+        if let Some(total_assets) = metrics::by_key("total_assets") {
+            let assets = instant_quarterly(facts, total_assets);
+            let by_end: BTreeMap<NaiveDate, &InstantPoint> = assets.iter().map(|p| (p.end, p)).collect();
+            let plain = best_grid
+                .iter()
+                .filter_map(|&(start, end, fq)| nearby_end(&by_end, end).map(|p| (start, end, fq, Some(p.value), Some(p.unit.clone()))))
+                .collect();
+            // Unlike eps, total_assets does get a TTM — scripts/test_quarterly.py's check_ttm
+            // only exempts metric='eps'; every other metric, this one included, is required to
+            // carry the sum of its trailing 4 quarters whenever all 4 are present.
+            rows.extend(attach_ttm_yoy(total_assets.key, false, plain));
+        }
+    }
+
+    rows
 }
 
 #[cfg(test)]
@@ -803,5 +952,146 @@ mod tests {
         let q = vec![(d(0), Some(0.0)), (d(365), Some(50.0))];
         let out = ttm_and_yoy(&q, false);
         assert_eq!(out[1].yoy, None);
+    }
+
+    /// `label_fiscal_quarters` reuses `derive_q4`'s resolved fiscal year to also recover and
+    /// label Q1, Q2 and Q3 (TASKS.md Q4) — including through the 1-day start/end gap real SEC
+    /// filings often have (Q1 ends 2024-03-31, Q2 starts 2024-04-01), via `nearby_end`.
+    #[test]
+    fn label_fiscal_quarters_labels_a_clean_chain() {
+        let quarters = vec![
+            qp("2024-01-01", "2024-03-31", 10.0),
+            qp("2024-04-01", "2024-06-30", 20.0),
+            qp("2024-07-01", "2024-09-30", 30.0),
+        ];
+        let annual = vec![ann("2024-12-31", 100.0)];
+        let m = by_key("revenue").unwrap();
+        let labeled = label_fiscal_quarters(&quarters, &annual, m);
+        assert_eq!(labeled.iter().map(|(fq, _)| *fq).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(labeled[0].1.value, 10.0);
+        assert_eq!(labeled[1].1.value, 20.0);
+        assert_eq!(labeled[2].1.value, 30.0);
+        assert_eq!(labeled[3].1.value, 40.0, "Q4 = 100 - (10+20+30)");
+    }
+
+    /// A fiscal year `derive_q4` can't resolve (no annual total nearby) contributes no rows at
+    /// all here, not partial Q1-Q3 rows — unlabeled quarters are left out, not guessed at.
+    #[test]
+    fn label_fiscal_quarters_empty_when_q4_cannot_be_derived() {
+        let quarters = vec![qp("2024-01-01", "2024-03-31", 10.0), qp("2024-04-01", "2024-06-30", 20.0)];
+        let m = by_key("revenue").unwrap();
+        assert!(label_fiscal_quarters(&quarters, &[], m).is_empty());
+    }
+
+    /// `nearby_end` is what makes the 1-day real-world gap above tolerable: it matches the
+    /// closest ending within 5 days, but refuses a match further out than that (found
+    /// integrating Q4 against AAPL's real fixture — see the function's own doc comment).
+    #[test]
+    fn nearby_end_tolerates_a_few_days_but_not_more() {
+        let q1 = qp("2024-01-01", "2024-03-29", 10.0);
+        let by_end: BTreeMap<NaiveDate, &QuarterPoint> = [(q1.end, &q1)].into_iter().collect();
+        let close = NaiveDate::from_ymd_opt(2024, 3, 31).unwrap();
+        assert_eq!(nearby_end(&by_end, close).map(|q| q.value), Some(10.0));
+        let far = NaiveDate::from_ymd_opt(2024, 4, 8).unwrap();
+        assert_eq!(nearby_end(&by_end, far), None);
+    }
+
+    /// A two-fiscal-year company with revenue, eps_diluted and total_assets, built the same way
+    /// `build_company_quarters` actually consumes real data (direct quarterly facts for Q1-Q3,
+    /// one annual 10-K fact per year for Q4 to derive from).
+    fn two_year_company() -> CompanyFacts {
+        let mut us_gaap: HashMap<String, Concept> = HashMap::new();
+        us_gaap.insert(
+            "Revenues".to_string(),
+            concept_with(
+                "USD",
+                vec![
+                    fact("2024-01-01", "2024-03-31", 10.0, "10-Q", "2024-04-20", "r1"),
+                    fact("2024-04-01", "2024-06-30", 20.0, "10-Q", "2024-07-20", "r2"),
+                    fact("2024-07-01", "2024-09-30", 30.0, "10-Q", "2024-10-20", "r3"),
+                    fact("2024-01-01", "2024-12-31", 100.0, "10-K", "2025-02-01", "y1"),
+                    fact("2025-01-01", "2025-03-31", 15.0, "10-Q", "2025-04-20", "r4"),
+                    fact("2025-04-01", "2025-06-30", 25.0, "10-Q", "2025-07-20", "r5"),
+                    fact("2025-07-01", "2025-09-30", 35.0, "10-Q", "2025-10-20", "r6"),
+                    fact("2025-01-01", "2025-12-31", 150.0, "10-K", "2026-02-01", "y2"),
+                ],
+            ),
+        );
+        us_gaap.insert(
+            "EarningsPerShareDiluted".to_string(),
+            concept_with(
+                "USD/shares",
+                vec![
+                    fact("2024-01-01", "2024-03-31", 1.0, "10-Q", "2024-04-20", "e1"),
+                    fact("2024-04-01", "2024-06-30", 2.0, "10-Q", "2024-07-20", "e2"),
+                    fact("2024-07-01", "2024-09-30", 3.0, "10-Q", "2024-10-20", "e3"),
+                    fact("2025-01-01", "2025-03-31", 1.5, "10-Q", "2025-04-20", "e4"),
+                    fact("2025-04-01", "2025-06-30", 2.5, "10-Q", "2025-07-20", "e5"),
+                    fact("2025-07-01", "2025-09-30", 3.5, "10-Q", "2025-10-20", "e6"),
+                ],
+            ),
+        );
+        us_gaap.insert(
+            "Assets".to_string(),
+            Concept {
+                label: None,
+                units: HashMap::from([(
+                    "USD".to_string(),
+                    vec![
+                        instant_fact("2024-03-31", 500.0, "10-Q", "2024-04-20", "a1"),
+                        instant_fact("2024-06-30", 520.0, "10-Q", "2024-07-20", "a2"),
+                        instant_fact("2024-09-30", 540.0, "10-Q", "2024-10-20", "a3"),
+                        instant_fact("2024-12-31", 560.0, "10-K", "2025-02-01", "a4"),
+                        instant_fact("2025-03-31", 580.0, "10-Q", "2025-04-20", "a5"),
+                        instant_fact("2025-06-30", 600.0, "10-Q", "2025-07-20", "a6"),
+                        instant_fact("2025-09-30", 620.0, "10-Q", "2025-10-20", "a7"),
+                        instant_fact("2025-12-31", 640.0, "10-K", "2026-02-01", "a8"),
+                    ],
+                )]),
+            },
+        );
+        let mut facts = HashMap::new();
+        facts.insert("us-gaap".to_string(), us_gaap);
+        CompanyFacts { cik: None, entity_name: "Acme".to_string(), facts }
+    }
+
+    /// A 20-F filer (foreign private issuer, never files a 10-Q) gets no quarterly rows at all,
+    /// whatever its companyfacts actually contain (CLAUDE.md policy, TASKS.md Q4).
+    #[test]
+    fn build_company_quarters_skips_20f_filers() {
+        assert!(build_company_quarters(&two_year_company(), true).is_empty());
+    }
+
+    /// eps_diluted is written out as "eps" (scripts/test_quarterly.py's and
+    /// tests/quarterly_expected.csv's name for it, not metrics::Metric's own key), borrows its
+    /// period_start/fiscal_quarter from revenue's reference grid (the only metric here with a
+    /// derivable Q4), and gets an explicit NULL row — not an absent one — for every Q4 ending on
+    /// that grid, since eps_diluted's own Q4 is never computed.
+    #[test]
+    fn build_company_quarters_renames_eps_and_fills_q4_with_null() {
+        let rows = build_company_quarters(&two_year_company(), false);
+        assert!(rows.iter().all(|r| r.metric != "eps_diluted"), "must be renamed to \"eps\"");
+        let eps: Vec<&QuarterlyRow> = rows.iter().filter(|r| r.metric == "eps").collect();
+        assert_eq!(eps.len(), 8, "4 quarters/year * 2 years, borrowed from revenue's grid");
+        let q4s: Vec<&&QuarterlyRow> = eps.iter().filter(|r| r.fiscal_quarter == 4).collect();
+        assert_eq!(q4s.len(), 2);
+        assert!(q4s.iter().all(|r| r.value.is_none()), "eps Q4 is always NULL, never derived");
+        let q1_2024 = eps.iter().find(|r| r.period_end == NaiveDate::from_ymd_opt(2024, 3, 31).unwrap()).unwrap();
+        assert_eq!(q1_2024.fiscal_quarter, 1);
+        assert_eq!(q1_2024.value, Some(1.0));
+    }
+
+    /// total_assets (Instant) has no quarters of its own at all — it borrows period_start and
+    /// fiscal_quarter from revenue's reference grid the same way eps does, but its own Q4 value
+    /// *is* a real reported balance (a 10-K's own total_assets), not NULL.
+    #[test]
+    fn build_company_quarters_borrows_grid_for_total_assets() {
+        let rows = build_company_quarters(&two_year_company(), false);
+        let assets: Vec<&QuarterlyRow> = rows.iter().filter(|r| r.metric == "total_assets").collect();
+        assert_eq!(assets.len(), 8);
+        let q4_2024 = assets.iter().find(|r| r.period_end == NaiveDate::from_ymd_opt(2024, 12, 31).unwrap()).unwrap();
+        assert_eq!(q4_2024.fiscal_quarter, 4);
+        assert_eq!(q4_2024.value, Some(560.0));
+        assert_eq!(q4_2024.period_start, NaiveDate::from_ymd_opt(2024, 9, 30).unwrap(), "borrowed from revenue's Q3 end");
     }
 }
