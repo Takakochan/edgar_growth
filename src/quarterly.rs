@@ -178,14 +178,16 @@ pub struct TtmYoy {
 ///
 /// YoY: vs. the closest quarter in the sequence whose end is 350-380 days before this one's —
 /// unlike TTM this doesn't require positional adjacency (a quarter can be missing without
-/// breaking it) — as `(value - prior) / abs(prior)`. Deliberately *not* the annual growth
-/// view's extra rule (NULL on a sign flip, db.rs's `growth` view): tests/quarterly_expected.csv
-/// and TASKS.md's own quarterly policy never mention that exception, and Q0's check_yoy
-/// requires yoy to be set whenever any matching prior value exists, sign flip or not — adding
-/// the annual rule here would make that check fail the first time a real company's quarter
-/// swings from a loss to a profit (or back) year over year. Only an exact zero prior value is
-/// left NULL (otherwise division by zero), and a prior quarter that exists but itself has no
-/// value (another Q4 EPS case) is treated as no match, same as Q0's own check does.
+/// breaking it) — as `(value - prior) / abs(prior)`. Same rule as the annual `growth` view
+/// (db.rs): NULL unless *both* values are strictly positive, not just "the prior isn't exactly
+/// zero" — a sign change, or a loss on either side, makes "% change" meaningless (TASKS.md
+/// decision, 2026-12-28, after the full-dataset run found ~21,560 real rows where the prior
+/// quarter was 0 — not divisible — and others where a loss-to-profit (or profit-to-loss) swing
+/// was quietly turned into a huge yoy number). An earlier version of this function deliberately
+/// used a looser rule than the annual view's, reasoning that Q0's check_yoy required yoy
+/// whenever any matching prior value existed, sign or zero aside; that reasoning was wrong, and
+/// Q10 brings check_yoy in line with this same rule. A prior quarter that exists but itself has
+/// no value (a Q4 EPS case) is treated as no match, same as before.
 pub fn ttm_and_yoy(quarters: &[(NaiveDate, Option<f64>)], per_share: bool) -> Vec<TtmYoy> {
     let mut sorted = quarters.to_vec();
     sorted.sort_by_key(|&(end, _)| end);
@@ -206,7 +208,7 @@ pub fn ttm_and_yoy(quarters: &[(NaiveDate, Option<f64>)], per_share: bool) -> Ve
                 .iter()
                 .rev()
                 .find_map(|&(e, pv)| (350..=380).contains(&(end - e).num_days()).then_some(pv).flatten());
-            prior.filter(|&p| p != 0.0).map(|p| (v - p) / p.abs())
+            prior.filter(|&p| p > 0.0 && v > 0.0).map(|p| (v - p) / p.abs())
         });
         out.push(TtmYoy { end, ttm, yoy });
     }
@@ -911,13 +913,38 @@ mod tests {
         assert_eq!(out[3].ttm, None);
     }
 
-    /// YoY is deliberately not NULLed on a sign flip (unlike db.rs's annual `growth` view) —
-    /// Q0's check_yoy requires it whenever a matching prior value exists, sign flip or not.
+    /// A sign flip (loss to profit) makes "% change" meaningless — same rule as the annual
+    /// `growth` view (TASKS.md Q8, after this was found computing a number here anyway).
     #[test]
-    fn yoy_present_even_across_a_sign_flip() {
+    fn yoy_none_across_a_sign_flip() {
         let q = vec![(d(0), Some(-20.0)), (d(365), Some(50.0))];
         let out = ttm_and_yoy(&q, false);
-        assert_eq!(out[1].yoy, Some((50.0 - -20.0) / 20.0));
+        assert_eq!(out[1].yoy, None);
+    }
+
+    /// The reverse sign flip (profit to loss) is just as meaningless.
+    #[test]
+    fn yoy_none_when_current_value_is_negative_but_prior_is_positive() {
+        let q = vec![(d(0), Some(20.0)), (d(365), Some(-10.0))];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[1].yoy, None);
+    }
+
+    /// Both quarters are losses (same sign, no "flip") — still NULL, since the rule requires
+    /// both values to be strictly positive, not merely "same sign as each other".
+    #[test]
+    fn yoy_none_when_prior_value_is_negative_even_without_a_sign_flip() {
+        let q = vec![(d(0), Some(-20.0)), (d(365), Some(-10.0))];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[1].yoy, None);
+    }
+
+    /// Both quarters strictly positive: yoy computes normally.
+    #[test]
+    fn yoy_present_when_both_prior_and_current_are_positive() {
+        let q = vec![(d(0), Some(20.0)), (d(365), Some(50.0))];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[1].yoy, Some((50.0 - 20.0) / 20.0));
     }
 
     /// No quarter at all exists 350-380 days earlier: yoy is None.
