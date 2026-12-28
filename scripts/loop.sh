@@ -115,6 +115,15 @@ python3 -I scripts/test_quarterly.py data/loop_export
 quarterly_code=$?
 set -e
 
+# ---- test_quarterly.py --self-test：quarterly.parquet が無くても通るはず（実装の中身ではなく、
+# テストスクリプト自身が各チェックの壊れ方を正しく見分けられるかを、自分で作った架空のデータで
+# 確かめるだけなので）。FAIL でも下の verify は必ず回す（他の2つと同じ形）。
+echo "== quarterly self-test"
+set +e
+python3 -I scripts/test_quarterly.py --self-test
+quarterly_selftest_code=$?
+set -e
+
 # ---- 判定
 echo "== verify"
 set +e
@@ -124,5 +133,6 @@ code=$?
 set -e
 [ "$r2_code" -eq 0 ] || code=1
 [ "$quarterly_code" -eq 0 ] || code=1
-echo "loop exit code: $code   (log: $LOG, r2 serving exit: $r2_code, quarterly exit: $quarterly_code)"
+[ "$quarterly_selftest_code" -eq 0 ] || code=1
+echo "loop exit code: $code   (log: $LOG, r2 serving exit: $r2_code, quarterly exit: $quarterly_code, quarterly self-test exit: $quarterly_selftest_code)"
 exit $code
