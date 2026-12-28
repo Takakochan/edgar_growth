@@ -203,6 +203,24 @@ revenue では LLM を使わない方針（上記「人が確認したこと」�
   commit/release）と、必要な Secret（`SEC_USER_AGENT`, `NEBIUS_API_KEY`）・権限
   （Workflow permissions: Read and write、ワークフロー自身の `contents: write`）に合わせて更新。
 
+`.github/workflows/nightly.yml` の1回目の実行が失敗した件も対応済み（2026-12-28）：
+- 原因1：`SEC_USER_AGENT` を Download SEC data ステップの env にしか渡していなかったため、
+  Ingest ステップの xbrl フェッチャーが「SEC_USER_AGENT is not set」で止まっていた。
+  `SEC_USER_AGENT` と `NEBIUS_API_KEY` を job 全体の `env:` に上げ、全ステップから見えるようにした
+  （`loop.sh` 自身は内部で `env -u NEBIUS_API_KEY` しているので、job env に NEBIUS_API_KEY があっても
+  ループの中では従来どおり呼ばれない）。
+- 原因2：`ingest | tee data/ingest.log` が、シェル未指定のステップ既定の `bash -e {0}`（pipefail
+  なし）で動いていたため、ingest が失敗してもパイプ全体の終了コードは `tee` のもの（0）になり、
+  ステップは成功扱いのまま最後の Smoke test（AAPL が見つからない）まで気づけなかった。
+  job に `defaults: run: shell: bash` を足し、全ステップを `bash --noprofile --norc -eo pipefail
+  {0}` で動かすようにした。
+  あわせて、Ingest の直後に `data/ingest.log` に `pass 1:` の行があるか確かめる専用ステップを
+  足した（無ければそこで `exit 1`）——pipefail だけに頼らない二重のチェック。
+- `Swatinem/rust-cache` に `cache-on-failure: true` を足した（失敗した実行でもビルドキャッシュを
+  残す）。
+- `actions/checkout` を v4→v7、`actions/cache` を v4→v6 に上げた（どちらも Node.js 20 が
+  2026-09-23 に GitHub Actions から使えなくなった後の最新メジャー版）。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。

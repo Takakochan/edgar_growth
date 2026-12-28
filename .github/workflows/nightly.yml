@@ -21,17 +21,31 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 300
+    # Without this, a step with no `shell:` of its own runs as `bash -e {0}` — no `pipefail` — so
+    # `ingest | tee data/ingest.log` reports success even when `ingest` itself failed (the first
+    # nightly run's actual failure: Ingest looked green, and only the later Smoke test, with
+    # nothing in the database, caught it). Setting the job default to `bash` makes every step run
+    # as `bash --noprofile --norc -eo pipefail {0}` instead.
+    defaults:
+      run:
+        shell: bash
+    env:
+      SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }} # e.g. "Takako Kunugi you@example.com"
+      NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
-      # Bundled DuckDB takes a long time to compile; cache it between runs.
+      # Bundled DuckDB takes a long time to compile; cache it between runs, and keep the cache
+      # even when a later step in this run fails (still worth more than a cold rebuild).
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       # Carries data/xbrl_cache/{accn}.xml between nightly runs so ingest's SEC fetches for
       # stale companies (CLAUDE.md item 6b) stay rare instead of re-fetching the same filings
       # every night. Scoped per workflow so a failed run's partial cache still saves.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: data/xbrl_cache
           key: xbrl-cache-${{ github.run_id }}
@@ -39,8 +53,6 @@ jobs:
             xbrl-cache-
 
       - name: Download SEC data
-        env:
-          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }} # e.g. "Takako Kunugi you@example.com"
         run: |
           test -n "$SEC_USER_AGENT" || { echo "SEC_USER_AGENT secret is not set"; exit 1; }
           mkdir -p data
@@ -67,8 +79,6 @@ jobs:
         run: ./scripts/loop.sh
 
       - name: Ingest
-        env:
-          NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
         run: |
           mkdir -p data/xbrl_cache
           ./target/release/edgar_growth ingest \
@@ -80,6 +90,17 @@ jobs:
             --xbrl-cache data/xbrl_cache \
             --llm-limit "${{ github.event.inputs.llm_limit || '1000' }}" \
             2>&1 | tee data/ingest.log
+
+      # Belt-and-suspenders alongside `pipefail`: a run that never gets this far through `ingest`
+      # — it crashed before finishing pass 1, or the step above somehow still reported success —
+      # is stopped here rather than silently falling through to Smoke test against an empty or
+      # stale database.
+      - name: Check ingest actually ran
+        run: |
+          grep -q '^pass 1:' data/ingest.log || {
+            echo "data/ingest.log has no 'pass 1:' line — ingest did not complete; failing the job."
+            exit 1
+          }
 
       - name: Write ingest summary
         if: always()
