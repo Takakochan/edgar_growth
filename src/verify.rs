@@ -215,6 +215,35 @@ pub fn run(conn: &Connection, expected_path: &Path, allow_path: &Path) -> Result
                 OR (p.level = 'sic3' AND substr(c1.sic, 1, 3) <> substr(c2.sic, 1, 3))
                 OR (p.level = 'sic2' AND substr(c1.sic, 1, 2) <> substr(c2.sic, 1, 2))",
         ),
+        (
+            // Pinned (ticker, cik) pairs for 5 well-known companies — checked only when we
+            // actually hold that cik (a smaller fixture is fine). For each one held, the ticker
+            // must still be in `tickers` pointing at that same cik, AND the company must have a
+            // primary_ticker (search requires companies.ticker IS NOT NULL). Earlier drafts of
+            // this check only looked at "does the ticker exist anywhere", which can never catch
+            // the ticker vanishing entirely — exactly what happened to JPM (CLAUDE.md) when the
+            // old HashMap-collapsing loader kept only the preferred share JPM-PD and silently
+            // dropped the "JPM" entry: that check would have seen no "JPM" row at all and had
+            // nothing to flag it as missing. Pinning to the cik lets the query assert the
+            // positive ("JPM must map to cik 19617") instead of merely reacting to a leftover.
+            "ticker_search", true,
+            "WITH want(ticker, cik) AS (
+                 VALUES ('AAPL', 320193), ('MSFT', 789019), ('JPM', 19617),
+                        ('GOOGL', 1652044), ('BRK-B', 1067983)
+             )
+             SELECT w.ticker, 'search', '',
+                    CASE
+                      WHEN NOT EXISTS (SELECT 1 FROM tickers t WHERE upper(t.ticker) = upper(w.ticker) AND t.cik = w.cik)
+                        THEN printf('ticker not found in tickers pointing to cik %s (may have been dropped, like JPM/JPM-PD)', CAST(w.cik AS VARCHAR))
+                      ELSE printf('cik %s has no primary_ticker set, so site search can never find it', CAST(w.cik AS VARCHAR))
+                    END
+             FROM want w
+             WHERE EXISTS (SELECT 1 FROM companies c WHERE c.cik = w.cik)
+               AND (
+                 NOT EXISTS (SELECT 1 FROM tickers t WHERE upper(t.ticker) = upper(w.ticker) AND t.cik = w.cik)
+                 OR NOT EXISTS (SELECT 1 FROM companies c WHERE c.cik = w.cik AND c.primary_ticker IS NOT NULL)
+               )",
+        ),
     ];
 
     for (check, is_fail, sql) in checks {
@@ -261,8 +290,8 @@ mod tests {
         let db_path = std::env::temp_dir().join(format!("edgar_verify_peers_test_{}.duckdb", std::process::id()));
         let conn = db::create(&db_path).unwrap();
         conn.execute_batch(
-            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, '3571', 'x', 'Nasdaq');
-             INSERT INTO companies VALUES (3, 'C', NULL, NULL, NULL, '9999', 'x', 'Nasdaq');
+            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', 'AAA');
+             INSERT INTO companies VALUES (3, 'C', NULL, NULL, NULL, '9999', 'x', 'Nasdaq', NULL);
              INSERT INTO tickers VALUES ('AAA', 1, 'A');",
         )
         .unwrap();
@@ -289,6 +318,59 @@ mod tests {
 
         let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
         assert_eq!(fails, 2, "expected exactly the self-peer and sic-mismatch FAILs, nothing else");
+
+        drop(conn);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("duckdb.wal"));
+    }
+
+    /// `ticker_search` is pinned to real (ticker, cik) pairs (here JPM / 19617) so it catches the
+    /// ticker being *entirely missing* from `tickers` — not just present-but-unfindable. A check
+    /// that only asked "does a ticker spelled JPM exist anywhere" would have stayed silent in
+    /// exactly the original bug (CLAUDE.md): the old `HashMap`-collapsing loader kept only the
+    /// preferred share "JPM-PD" for cik 19617 and dropped "JPM" outright, so there'd have been no
+    /// "JPM" row to react to at all. Also covers: ticker present but `primary_ticker` unset (still
+    /// unfindable by the site's search), the normal passing case, and a pinned cik we don't hold
+    /// (JPM here if we only loaded, say, AAPL/MSFT — never counted, not even looked at).
+    #[test]
+    fn ticker_search_catches_a_missing_ticker_and_a_missing_primary_ticker() {
+        const JPM_CIK: i64 = 19617;
+        let db_path = std::env::temp_dir().join(format!("edgar_verify_ticker_search_test_{}.duckdb", std::process::id()));
+        let conn = db::create(&db_path).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO companies VALUES ({JPM_CIK}, 'JPMorgan', NULL, NULL, NULL, '6021', 'x', 'NYSE', NULL);
+             INSERT INTO tickers VALUES ('JPM-PD', {JPM_CIK}, 'JPMorgan');"
+        ))
+        .unwrap();
+        db::finalize(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE peers (cik BIGINT, peer_cik BIGINT, rank INTEGER, level VARCHAR, sic_used VARCHAR);",
+        )
+        .unwrap();
+
+        let exp_path =
+            TempFile(std::env::temp_dir().join(format!("edgar_verify_ticker_search_exp_{}.csv", std::process::id())));
+        std::fs::write(&exp_path.0, "ticker,metric,period_end,value,rel_tol\n").unwrap();
+        let allow_path =
+            TempFile(std::env::temp_dir().join(format!("edgar_verify_ticker_search_allow_{}.csv", std::process::id())));
+        std::fs::write(&allow_path.0, "ticker,check,metric,period_end,reason\n").unwrap();
+
+        // 1. Only "JPM-PD" exists for cik 19617 — the literal "JPM" ticker is entirely absent.
+        //    This is the original bug: the old check (gated on "does JPM exist anywhere") would
+        //    have found nothing to flag.
+        let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
+        assert_eq!(fails, 1, "the \"JPM\" ticker itself is missing for cik 19617 (only JPM-PD survived)");
+
+        // 2. "JPM" now exists and points at the right cik, but the company still has no
+        //    primary_ticker — still unfindable by the site's search (c.ticker IS NOT NULL).
+        conn.execute_batch(&format!("INSERT INTO tickers VALUES ('JPM', {JPM_CIK}, 'JPMorgan');")).unwrap();
+        let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
+        assert_eq!(fails, 1, "JPM exists now, but cik 19617 still has no primary_ticker");
+
+        // 3. primary_ticker set — fully findable, check goes quiet.
+        conn.execute_batch(&format!("UPDATE companies SET primary_ticker = 'JPM' WHERE cik = {JPM_CIK};")).unwrap();
+        let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
+        assert_eq!(fails, 0, "once primary_ticker is set, JPM is findable and the check is quiet");
 
         drop(conn);
         let _ = std::fs::remove_file(&db_path);
