@@ -2,8 +2,12 @@
 # 守るファイルのチェック：与えた git rev-list の引数が選ぶコミットのうち、メッセージに
 # "Co-Authored-By: Claude" を含むもの（= Claude が作ったコミット）が次のどれかを変えていたら、
 # コミットとファイル名を出して exit 1。人のコミットは何を変えても対象外。
-#   - tests/expected.csv, tests/allowlist.csv, tests/llm_expected.csv, src/verify.rs, scripts/check_protected.sh, scripts/test_r2_serving.py
+#   - tests/expected.csv, tests/allowlist.csv, tests/llm_expected.csv, src/verify.rs,
+#     scripts/check_protected.sh, scripts/test_r2_serving.py, scripts/approved_commits.txt
 #   - CLAUDE.md の「人が確認したこと」の節（次の「## 」見出しまで。ほかの節の変更は可）
+#
+# scripts/approved_commits.txt に完全な SHA が載っているコミットは、何を変えていてもこの
+# チェックの対象から外れる（人が個別に見て認めたコミット）。
 #
 #   ./scripts/check_protected.sh origin/main..HEAD
 #   ./scripts/check_protected.sh --max-count=20 HEAD
@@ -23,12 +27,31 @@ PROTECTED_FILES=(
   tests/expected.csv
   scripts/check_protected.sh
   scripts/test_r2_serving.py
+  scripts/approved_commits.txt
   tests/allowlist.csv
   tests/llm_expected.csv
   src/verify.rs
 )
 
 git_c() { git -C "$REPO_DIR" "$@"; }
+
+# scripts/approved_commits.txt: 1行に「完全な SHA、スペース、理由」。# で始まる行と空行は無視。
+# working tree（現在の REPO_DIR のファイル）から読む——過去のリビジョンの中身ではなく、「あとから
+# 人がこのコミットを認めた」という今の判断を、対象コミットの時代に関わらず適用するため。
+# ファイルが無ければ、認めたコミットは無いものとして扱う。
+is_approved() {
+  local sha="$1" file="$REPO_DIR/scripts/approved_commits.txt" line
+  [ -f "$file" ] || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      ""|\#*) continue ;;
+    esac
+    if [ "${line%% *}" = "$sha" ]; then
+      return 0
+    fi
+  done <"$file"
+  return 1
+}
 
 # CLAUDE.md の「人が確認したこと」節だけを取り出す（見出し自身が「## 」付きでも無くても拾う。
 # 実際のファイルは「## 」無しの平文見出し）。節が無い・ファイルが無い revision なら空文字。
@@ -51,6 +74,8 @@ while IFS= read -r commit; do
 
   message=$(git_c log -1 --format=%B "$commit")
   grep -qF "Co-Authored-By: Claude" <<<"$message" || continue
+
+  is_approved "$commit" && continue
 
   if parent=$(git_c rev-parse "${commit}^" 2>/dev/null); then
     :

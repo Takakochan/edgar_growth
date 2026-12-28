@@ -105,5 +105,28 @@ check "Claude commit adding a line to the protected CLAUDE.md section" 1 "HEAD~1
 # 8. 最初のコミット（親なし）そのものが対象範囲に入っても、落ちずに扱える。
 check "range covering the parentless baseline commit too" 1 "--max-count=20 HEAD"
 
+# 9. scripts/approved_commits.txt にある（人が後から個別に認めた）コミットは、守るファイルを
+#    変えていても対象から外れる。
+echo "500,extra5" >>"$TMP/tests/expected.csv"
+claude_commit "edit expected.csv (to be approved after the fact)"
+approved_sha=$(git -C "$TMP" rev-parse HEAD)
+mkdir -p "$TMP/scripts"
+cat >"$TMP/scripts/approved_commits.txt" <<EOF
+# test fixture
+$approved_sha approved for this test
+EOF
+check "a commit listed in approved_commits.txt is skipped even though it touches a protected file" 0 "HEAD~1..HEAD"
+
+# 10. approved_commits.txt にない（認めていない）コミットは、同じ守るファイルを変えても今までどおり落ちる。
+echo "600,extra6" >>"$TMP/tests/expected.csv"
+claude_commit "edit expected.csv (not approved)"
+check "a commit not listed in approved_commits.txt still fails" 1 "HEAD~1..HEAD"
+
+# 11. approved_commits.txt 自体も守るファイル：Claude のコミットが変えたら落ちる。
+echo "# tampering" >>"$TMP/scripts/approved_commits.txt"
+git -C "$TMP" add scripts/approved_commits.txt # test 9 created it but never committed it
+claude_commit "edit approved_commits.txt itself"
+check "Claude commit touching approved_commits.txt itself" 1 "HEAD~1..HEAD"
+
 echo "check_protected tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
