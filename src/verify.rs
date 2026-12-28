@@ -195,6 +195,26 @@ pub fn run(conn: &Connection, expected_path: &Path, allow_path: &Path) -> Result
              FROM g JOIN scope s ON s.cik = g.cik
              WHERE abs(g.yoy) > 0.8 AND g.value > 0 AND g.prev > 0",
         ),
+        (
+            // A company must never be listed as its own peer.
+            "peer_self", true,
+            "SELECT s.ticker, 'peers', '', printf('peer_cik equals cik (%s)', CAST(p.cik AS VARCHAR))
+             FROM peers p JOIN scope s ON s.cik = p.cik
+             WHERE p.peer_cik = p.cik",
+        ),
+        (
+            // A peer's own SIC must actually fall within the range `peers.level` claims:
+            // sic4 needs the exact same 4-digit SIC, sic3/sic2 need the matching prefix.
+            "peer_sic", true,
+            "SELECT s.ticker, 'peers', '', printf('peer %s (sic %s) not within claimed level %s of self sic %s',
+                    CAST(p.peer_cik AS VARCHAR), c2.sic, p.level, c1.sic)
+             FROM peers p JOIN scope s ON s.cik = p.cik
+             JOIN companies c1 ON c1.cik = p.cik
+             JOIN companies c2 ON c2.cik = p.peer_cik
+             WHERE (p.level = 'sic4' AND c1.sic <> c2.sic)
+                OR (p.level = 'sic3' AND substr(c1.sic, 1, 3) <> substr(c2.sic, 1, 3))
+                OR (p.level = 'sic2' AND substr(c1.sic, 1, 2) <> substr(c2.sic, 1, 2))",
+        ),
     ];
 
     for (check, is_fail, sql) in checks {
@@ -216,4 +236,62 @@ pub fn run(conn: &Connection, expected_path: &Path, allow_path: &Path) -> Result
         t.pass, t.fail, t.warn, t.allowed
     );
     Ok(t.fail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use std::path::PathBuf;
+
+    struct TempFile(PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// `peer_self` and `peer_sic` must catch a company listed as its own peer, and a peer whose
+    /// actual SIC doesn't fall within the range `peers.level` claims — mistakes a bug in
+    /// `peers::compute_peers` (or a hand-edited `peers` table) could otherwise make silently.
+    /// One real `expected` row (that passes) keeps the baseline FAIL count at 0, so every FAIL
+    /// this test sees comes from the two bad peer rows.
+    #[test]
+    fn peer_checks_catch_self_peer_and_sic_mismatch() {
+        let db_path = std::env::temp_dir().join(format!("edgar_verify_peers_test_{}.duckdb", std::process::id()));
+        let conn = db::create(&db_path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, '3571', 'x', 'Nasdaq');
+             INSERT INTO companies VALUES (3, 'C', NULL, NULL, NULL, '9999', 'x', 'Nasdaq');
+             INSERT INTO tickers VALUES ('AAA', 1, 'A');",
+        )
+        .unwrap();
+        {
+            let mut app = conn.appender("facts_stage").unwrap();
+            app.append_row(duckdb::params![
+                1i64, "revenue", "2020-01-01", 1.0, "USD", "us-gaap", "Revenues", "2020-02-01", "a1", "priority"
+            ])
+            .unwrap();
+            app.flush().unwrap();
+        }
+        db::finalize(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE peers (cik BIGINT, peer_cik BIGINT, rank INTEGER, level VARCHAR, sic_used VARCHAR);
+             INSERT INTO peers VALUES (1, 1, 1, 'sic4', '3571');
+             INSERT INTO peers VALUES (1, 3, 2, 'sic4', '3571');",
+        )
+        .unwrap();
+
+        let exp_path = TempFile(std::env::temp_dir().join(format!("edgar_verify_peers_exp_{}.csv", std::process::id())));
+        std::fs::write(&exp_path.0, "ticker,metric,period_end,value,rel_tol\nAAA,revenue,2020-01-01,1,0.01\n").unwrap();
+        let allow_path = TempFile(std::env::temp_dir().join(format!("edgar_verify_peers_allow_{}.csv", std::process::id())));
+        std::fs::write(&allow_path.0, "ticker,check,metric,period_end,reason\n").unwrap();
+
+        let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
+        assert_eq!(fails, 2, "expected exactly the self-peer and sic-mismatch FAILs, nothing else");
+
+        drop(conn);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("duckdb.wal"));
+    }
 }
