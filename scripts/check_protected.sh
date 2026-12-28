@@ -2,7 +2,7 @@
 # 守るファイルのチェック：与えた git rev-list の引数が選ぶコミットのうち、メッセージに
 # "Co-Authored-By: Claude" を含むもの（= Claude が作ったコミット）が次のどれかを変えていたら、
 # コミットとファイル名を出して exit 1。人のコミットは何を変えても対象外。
-#   - tests/expected.csv, tests/allowlist.csv, tests/llm_expected.csv, src/verify.rs
+#   - tests/expected.csv, tests/allowlist.csv, tests/llm_expected.csv, src/verify.rs, scripts/check_protected.sh, scripts/test_r2_serving.py
 #   - CLAUDE.md の「人が確認したこと」の節（次の「## 」見出しまで。ほかの節の変更は可）
 #
 #   ./scripts/check_protected.sh origin/main..HEAD
@@ -21,6 +21,8 @@ EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
 
 PROTECTED_FILES=(
   tests/expected.csv
+  scripts/check_protected.sh
+  scripts/test_r2_serving.py
   tests/allowlist.csv
   tests/llm_expected.csv
   src/verify.rs
