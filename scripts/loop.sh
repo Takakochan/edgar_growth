@@ -34,6 +34,11 @@ echo "== check_protected"
 echo "== deploy_pages"
 ./scripts/test_deploy_pages.sh
 
+# ---- R2 へのアップロード（scripts/upload_r2.sh、TASKS.md T3）自体のテスト。偽の wrangler を使うので
+# Cloudflare へは一切アクセスしない。
+echo "== upload_r2"
+./scripts/test_upload_r2.sh
+
 # ---- fixtures（対象企業の companyfacts JSON と ticker 表）
 if [ "${REFRESH:-0}" = 1 ] || [ ! -f "$FIX/company_tickers.json" ]; then
   for f in data/companyfacts.zip data/company_tickers.json; do

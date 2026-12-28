@@ -34,7 +34,7 @@
 - [x] T2：wrangler.toml に R2 のバインディング（DATA → edgar-growth-data）を書く。
   - 完了条件：loop.sh の中の wrangler pages dev が、この設定で動く。
 
-- [ ] T3：scripts/upload_r2.sh を作る
+- [x] T3：scripts/upload_r2.sh を作る
   - out の Parquet と meta.json を latest/ に上げ、edgar.duckdb を history/YYYY-MM-DD/ に上げる。
     history/ の 30 日より古いものを消す。
   - テスト：PATH の先頭の偽の wrangler で、上げるファイルの一覧、消す対象の選び方（30日の境目）、
