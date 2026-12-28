@@ -9,6 +9,7 @@
 
 mod db;
 mod facts;
+mod fx;
 mod llm;
 mod metrics;
 mod peers;
@@ -106,6 +107,11 @@ struct IngestArgs {
     /// build the `peers` table. Without it, those columns stay empty and `peers` is empty too.
     #[arg(long)]
     submissions: Option<PathBuf>,
+    /// USD exchange rates for comparing company sizes across currencies when building `peers`
+    /// (CLAUDE.md: a human maintains this file; ingest only reads it). A missing file just means
+    /// no rate is known for anything but USD.
+    #[arg(long, default_value = "data_static/fx_usd.csv")]
+    fx: PathBuf,
     #[arg(long, default_value = "data/edgar.duckdb")]
     db: PathBuf,
     #[arg(long, default_value = "tag_map.csv")]
@@ -214,6 +220,7 @@ fn classify_parse_error(e: &serde_json::Error) -> String {
 fn ingest(a: IngestArgs) -> Result<()> {
     let mut tag_map = TagMap::load(&a.tag_map)?;
     let conn = db::create(&a.db)?;
+    let fx_rates = fx::load(&a.fx)?;
     let tickers: HashMap<u64, String> = match &a.tickers {
         Some(p) => db::load_tickers(&conn, p)?,
         None => HashMap::new(),
@@ -305,7 +312,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
             let exchange = sub.as_ref().map(|s| s.exchange()).filter(|s| !s.is_empty());
             comp_app.append_row(params![
                 cik as i64, f.entity_name, la.filed, la.end.map(|d| d.to_string()), la.accn,
-                sic, sic_description, exchange
+                sic, sic_description, exchange, tickers.get(&cik)
             ])?;
 
             for (mi, m) in METRICS.iter().enumerate() {
@@ -363,8 +370,9 @@ fn ingest(a: IngestArgs) -> Result<()> {
         dump_jobs(path, &jobs, &tickers)?;
         eprintln!("dumped {} jobs to {} (LLM not called)", jobs.len(), path.display());
         db::finalize(&conn)?;
-        let peers_built = db::build_peers(&conn)?;
+        let (peers_built, unknown_currencies) = db::build_peers(&conn, &fx_rates)?;
         eprintln!("peers: {peers_built} rows");
+        print_unknown_currencies(&unknown_currencies);
         if let Some(dir) = &a.export {
             db::export_parquet(&conn, dir)?;
             db::write_meta(&conn, dir)?;
@@ -442,8 +450,9 @@ fn ingest(a: IngestArgs) -> Result<()> {
     }
 
     db::finalize(&conn)?;
-    let peers_built = db::build_peers(&conn)?;
+    let (peers_built, unknown_currencies) = db::build_peers(&conn, &fx_rates)?;
     eprintln!("peers: {peers_built} rows");
+    print_unknown_currencies(&unknown_currencies);
     if let Some(dir) = &a.export {
         db::export_parquet(&conn, dir)?;
         db::write_meta(&conn, dir)?;
@@ -467,6 +476,18 @@ fn llm_stats_lines(asked_llm: &BTreeMap<&'static str, usize>, llm_disabled_none:
                 .then(|| format!("  {}: asked LLM {asked}, LLM-disabled NONE {disabled_none}", m.key))
         })
         .collect()
+}
+
+/// Reports which currencies `build_peers` had no USD rate for, and how many companies each one
+/// affected — so a human knows what to add to data_static/fx_usd.csv next (CLAUDE.md).
+fn print_unknown_currencies(unknown: &BTreeMap<String, usize>) {
+    if unknown.is_empty() {
+        return;
+    }
+    eprintln!("peers: no fx rate for {} currenc{}:", unknown.len(), if unknown.len() == 1 { "y" } else { "ies" });
+    for (currency, count) in unknown {
+        eprintln!("  {currency}: {count} companies");
+    }
 }
 
 fn print_llm_stats(asked_llm: &BTreeMap<&'static str, usize>, llm_disabled_none: &BTreeMap<&'static str, usize>) {
@@ -667,7 +688,7 @@ fn llm_eval(a: LlmEvalArgs) -> Result<()> {
     let tag_map = TagMap::load(&a.tag_map)?;
     let mut archive = zip::ZipArchive::new(std::fs::File::open(&a.zip)?)?;
     let tickers: HashMap<u64, String> = match &a.tickers {
-        Some(p) => db::read_ticker_map(p)?.into_iter().map(|(cik, e)| (cik, e.ticker)).collect(),
+        Some(p) => db::primary_tickers(&db::read_ticker_entries(p)?),
         None => HashMap::new(),
     };
     let mut out = a.out.as_ref().map(csv::Writer::from_path).transpose()?;

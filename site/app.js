@@ -27,7 +27,7 @@ async function loadDatabase() {
   await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
 
   const conn = await db.connect();
-  for (const name of ["companies", "growth", "summary", "peers"]) {
+  for (const name of ["companies", "tickers", "growth", "summary", "peers"]) {
     const url = new URL(`data/${name}.parquet`, document.baseURI).toString();
     const buf = await (await fetch(url)).arrayBuffer();
     await db.registerFileBuffer(`${name}.parquet`, new Uint8Array(buf));
@@ -255,27 +255,29 @@ async function renderChart() {
   const rows = rowsOf(await conn.query(fill(QUERIES.series, { metric: currentMetric, ciks: ciks.join(",") })));
   const rowsByCik = new Map(selected.map((c) => [c.cik, rows.filter((r) => r.cik === c.cik)]));
 
-  let uplotData, uplotSeries, title;
+  let uplotData, uplotSeries, title, axisSplits;
   if (chartMode === "yoy") {
     const years = [...new Set(rows.map((r) => toYear(r.period_end)))].sort((a, b) => a - b);
-    const xs = years;
-    const ys = selected.map((c) => {
+    const n = selected.length;
+    // uPlot's bars plugin draws every series at the same x position with no built-in side-by-
+    // side grouping, so plain per-year x values would stack one company's bars on top of
+    // another's. Instead, give each company its own small x-offset within each year (symmetric
+    // around the year itself, so the group as a whole is still centered on it) — every x
+    // position in the combined axis below then belongs to exactly one company's bar.
+    const slot = 1 / (n + 1);
+    const offset = (i) => (i - (n - 1) / 2) * slot;
+    const xs = [...new Set(years.flatMap((y) => selected.map((_, i) => y + offset(i))))].sort((a, b) => a - b);
+    const ys = selected.map((c, i) => {
       const byYear = new Map(rowsByCik.get(c.cik).map((r) => [toYear(r.period_end), r.yoy]));
-      return years.map((y) => (byYear.has(y) ? byYear.get(y) * 100 : null));
+      const ownXs = new Map(years.filter((y) => byYear.has(y)).map((y) => [y + offset(i), byYear.get(y) * 100]));
+      return xs.map((x) => (ownXs.has(x) ? ownXs.get(x) : null));
     });
     uplotData = [xs, ...ys];
-    // uPlot's bars plugin draws every series at the same x position (no built-in side-by-side
-    // grouping), so with more than one company selected the bars stack on top of each other —
-    // a translucent fill keeps bars behind the frontmost one visible instead of fully hidden.
-    const barPaths = uPlot.paths.bars({ size: [0.6, 100] });
+    axisSplits = years; // label only at each group's center (the plain year), not every bar
+    const barPaths = uPlot.paths.bars({ size: [0.85, 100] });
     uplotSeries = [
       {},
-      ...selected.map((c, i) => ({
-        label: c.ticker || c.name,
-        stroke: palette(i),
-        fill: paletteAlpha(i, selected.length > 1 ? 0.55 : 1),
-        paths: barPaths,
-      })),
+      ...selected.map((c, i) => ({ label: c.ticker || c.name, stroke: palette(i), fill: palette(i), paths: barPaths })),
     ];
     title = `${METRIC_LABELS[currentMetric]} — year-over-year change (%)`;
   } else {
@@ -289,6 +291,7 @@ async function renderChart() {
     uplotData = [years, ...ys];
     uplotSeries = [{}, ...selected.map((c, i) => ({ label: c.ticker || c.name, stroke: palette(i), width: 2 }))];
     title = `${METRIC_LABELS[currentMetric]} — indexed to 100 at first common year`;
+    axisSplits = years;
   }
 
   if (chart) chart.destroy();
@@ -300,7 +303,7 @@ async function renderChart() {
       title,
       series: uplotSeries,
       scales: { x: { time: false } },
-      axes: [{ values: (_u, splits) => splits.map((y) => String(y)) }, {}],
+      axes: [{ values: (_u, splits) => splits.map((y) => String(y)), splits: () => axisSplits }, {}],
     },
     uplotData,
     chartEl,
@@ -317,10 +320,6 @@ const PALETTE = [
 function palette(i) {
   const [r, g, b] = PALETTE[i % PALETTE.length];
   return `rgb(${r}, ${g}, ${b})`;
-}
-function paletteAlpha(i, alpha) {
-  const [r, g, b] = PALETTE[i % PALETTE.length];
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
 async function refresh() {

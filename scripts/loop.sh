@@ -26,16 +26,28 @@ if [ "${REFRESH:-0}" = 1 ] || [ ! -f "$FIX/company_tickers.json" ]; then
     [ -f "$f" ] || { echo "missing $f — README の手順で SEC からダウンロードしてください"; exit 2; }
   done
   rm -rf "$FIX" && mkdir -p "$FIX"
+  CIKS=""
   for t in $TICKERS; do
     cik=$(jq -r --arg t "$t" '[.[] | select(.ticker == $t) | .cik_str][0] // empty' data/company_tickers.json)
     [ -n "$cik" ] || { echo "ticker $t not found in company_tickers.json"; exit 2; }
     f=$(printf "CIK%010d.json" "$cik")
     unzip -o -j -q data/companyfacts.zip "$f" -d "$FIX"
     echo "fixture: $t -> $f"
+    CIKS="$CIKS $cik"
   done
-  jq --arg ts "$TICKERS" '($ts | split(" ") | map(select(. != ""))) as $want
-      | with_entries(select(.value.ticker as $t | $want | index($t)))' \
+  # Keep every ticker SEC lists for these CIKs, not just the one matching $TICKERS exactly — a
+  # company can have more than one (e.g. a preferred-share class alongside common stock), and
+  # site/queries.js's search must find a company by any of them, not just its primary ticker.
+  jq --arg cks "$CIKS" '($cks | split(" ") | map(select(length > 0) | tonumber)) as $want
+      | with_entries(select(.value.cik_str as $c | $want | index($c) != null))' \
      data/company_tickers.json > "$FIX/company_tickers.json"
+  # Guarantee at least one multi-ticker-per-company case even if none of the 5 above happens to
+  # have a second ticker in the live SEC file right now — db.rs's primary_tickers (dash-ticker
+  # deprioritization) and site/queries.js's search-by-any-ticker both need one to exercise end to
+  # end, not just in their own unit tests.
+  jq '. + {"test_jpm_pd": {"cik_str": 19617, "ticker": "JPM-PD", "title": "JPMORGAN CHASE & CO"}}' \
+     "$FIX/company_tickers.json" > "$FIX/company_tickers.json.tmp"
+  mv "$FIX/company_tickers.json.tmp" "$FIX/company_tickers.json"
 fi
 
 rm -f data/fixtures.zip

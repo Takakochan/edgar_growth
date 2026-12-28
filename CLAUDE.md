@@ -330,6 +330,56 @@ revenue では LLM を使わない方針（上記「人が確認したこと」�
 - `.gitignore` に `site/data/*.parquet`・`site/data/meta.json` を追加（`data/` と同様、
   生成物でありコミットしない）。
 
+同業の選び方とティッカーの3つの問題を直した（ユーザー指摘、2026-12-28）：
+- ティッカーが1社1つしか残らない件：`db::read_ticker_map`（`company_tickers.json` を
+  `HashMap<String, TickerEntry>` に deserialize していたため、同じ CIK の複数行——JPM の普通株
+  "JPM" と優先株 "JPM-PD"——が collapse し、生き残る方はファイルの順序に関係なく不定だった）を
+  削除。`db::read_ticker_entries`（`serde_json::Map`——Cargo.toml に元々ある `preserve_order`
+  のおかげでファイル順を保つ——で読む）と、CIK ごとに「代表のティッカー」を1つ選ぶ
+  `db::primary_tickers`（ファイルで最初に出てくる行のティッカーを使うが、ハイフンを含むもの
+  ——優先株など——はハイフン無しのものがほかにあれば後回しにする）に置き換えた。
+  `companies` テーブルに `primary_ticker` 列を追加し、`tickers` テーブルは
+  （代表だけでなく）`company_tickers.json` の全ティッカーを保持するように変更。
+  `export_parquet` の `companies.parquet` は `primary_ticker` を `ticker` 列として出し
+  （以前は `tickers` と LEFT JOIN していたため、1ティッカー1行で会社が重複して出ていた）、
+  新しく `tickers.parquet`（ticker, cik の全件）も export に追加。`site/queries.js` の
+  `search` クエリは `tickers` を `EXISTS` で引いてどのティッカーでも見つかるようにしつつ、
+  表示する `ticker` 列は `companies.primary_ticker` のまま（代表のティッカーで統一表示）。
+  `tests/fixtures/company_tickers.json` に JPM-PD を JPM より先に挿入し、
+  `scripts/loop.sh` のフィクスチャ生成もティッカー文字列ではなく CIK で全件拾うよう直した上で
+  JPM-PD を無条件に1件追加（`REFRESH=1` でも regression が再現するように）。
+  `scripts/test_site_queries.py` に、"JPM-PD" で検索して cik 19617 が見つかり、表示は "JPM" に
+  なることを確かめる専用チェックを追加。`src/verify.rs` に `ticker_search`
+  （tickers にある AAPL/MSFT/JPM/GOOGL/BRK-B が、存在するものについてはその会社の
+  `primary_ticker` が必ず設定されている——site の検索条件 `c.ticker IS NOT NULL` を満たす——か
+  確認するチェック）を追加。これは**まだ `src/verify.rs` に書いただけで、この回のコミットには
+  含めていない**（ユーザー指示：verify.rs の変更は書くだけでコミットしない）。
+- 規模の比較に通貨が混ざる件：`data_static/fx_usd.csv`（列は currency, usd_per_unit, as_of,
+  source。人が作る前提で、今はヘッダーだけ）を読む `src/fx.rs` を新規追加
+  （`fx::load` は USD を常に 1.0 として扱う）。`peers.rs` の `CompanyInfo.assets_usd` を
+  `Option<f64>` から `Option<AssetUsd>`（`Known(f64)` / `UnknownCurrency` の2値）に変更し、
+  レートが無い通貨の会社は「同業の候補にはなるが、同じ SIC 範囲内では常に最後に回る」
+  （距離0扱いで cik の若い順にのみ並ぶ）ようにした。`revenue_usd: Option<f64>` も
+  `CompanyInfo` に追加（重複排除で使う、下記）。`db::build_peers` は `fx_rates` を受け取り、
+  総資産・売上を USD に変換してから `peers::compute_peers` に渡し、レートが無かった通貨と
+  会社数を `BTreeMap<String, usize>` で返す。`ingest` の最後にこれを出力
+  （`peers: no fx rate for N currencies: ...`）。`--fx <path>` という CLI オプションを追加
+  （既定 `data_static/fx_usd.csv`）。loop.sh のフィクスチャ5社のうち TSM（台湾ドル）だけが
+  レート無しとして扱われることを実際の ingest 出力で確認した。
+- 同じ会社が2回入る件（AAPL の同業に Dell Technologies と子会社の Dell International
+  L.L.C. の両方）：`peers.rs` に `near_duplicate`（総資産・売上のどちらも USD 換算で1%以内なら
+  同じ事業の二重計上とみなす。片方でもデータが無ければ重複とは判定しない＝fail open）を追加。
+  候補を採用する際、ターゲット自身、またはすでに選んだ同業のどちらかと重複していれば、
+  候補を消費せずスキップする（`compute_peers` の `near_duplicate(t, c) ||
+  chosen.iter().any(...)`）。ユニットテストを4本追加（ターゲット自身との重複、
+  すでに選んだ同業との重複、総資産だけ近くても重複にならないこと、売上データが無ければ
+  誤判定しないこと）。
+- 画面の前年比の棒グラフが会社間で重なって見える件：`site/app.js` の YoY 描画を、
+  uPlot の bars プラグインが全系列を同じ x 位置に描く仕様を逆手に取り、年ごとに会社の数だけ
+  x 位置をずらした「結合 x 軸」（`year + (companyIndex - (n-1)/2) * slot`）に書き換え、
+  横に並ぶようにした。軸ラベルは `axes[].splits` を上書きして各グループの中心（元の年）にだけ
+  出すようにした（半透明の塗りで隠す前回の応急処置は不要になり削除）。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。

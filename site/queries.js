@@ -9,18 +9,28 @@
 // see `fill` and its callers in app.js — so no free-text user input ever reaches `{q}` either:
 // it's single-quote-escaped first (SQL string literal, not a shell/HTML context).
 //
-// Expects these views already created over the exported Parquet files: companies, growth,
-// summary, peers (see app.js's `loadDatabase`).
+// Expects these views already created over the exported Parquet files: companies, tickers,
+// growth, summary, peers (see app.js's `loadDatabase`). `tickers` holds every ticker SEC lists
+// for a company (a preferred-share class, a second common-stock class, ...); `companies.ticker`
+// is only the one "representative" ticker chosen for display (db::primary_tickers) — search must
+// match on any of a company's tickers, never just its representative one, or a company whose
+// representative ticker isn't the one someone typed would be unfindable.
 export const QUERIES = {
-  // Companies matching a ticker or name substring, ticker-exact match first. {q} must already
-  // be single-quote-escaped (doubled) by the caller — it is the one query here that takes free
-  // text instead of a validated integer.
+  // Companies matching any of their tickers, or a name substring — ticker-exact match (on any of
+  // their tickers, not just the representative one) first. {q} must already be single-quote-
+  // escaped (doubled) by the caller — it is the one query here that takes free text instead of a
+  // validated integer.
   search: `
-    SELECT cik, name, ticker, sic, sic_description
-    FROM companies
-    WHERE ticker IS NOT NULL
-      AND (ticker ILIKE '%{q}%' OR name ILIKE '%{q}%')
-    ORDER BY (upper(ticker) = upper('{q}')) DESC, name
+    SELECT c.cik, c.name, c.ticker, c.sic, c.sic_description
+    FROM companies c
+    WHERE c.ticker IS NOT NULL
+      AND (
+        EXISTS (SELECT 1 FROM tickers t WHERE t.cik = c.cik AND t.ticker ILIKE '%{q}%')
+        OR c.name ILIKE '%{q}%'
+      )
+    ORDER BY
+      EXISTS (SELECT 1 FROM tickers t WHERE t.cik = c.cik AND upper(t.ticker) = upper('{q}')) DESC,
+      c.name
     LIMIT 20
   `,
 

@@ -14,6 +14,11 @@
     "ticker": "WMT",
     "title": "Walmart Inc."
   },
+  "12": {
+    "cik_str": 19617,
+    "ticker": "JPM-PD",
+    "title": "JPMORGAN CHASE & CO"
+  },
   "13": {
     "cik_str": 19617,
     "ticker": "JPM",

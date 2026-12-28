@@ -1,11 +1,11 @@
 //! DuckDB storage. The database is rebuilt from companyfacts.zip on every run
 //! (everything in it is reproducible); only tag_map.csv is carried between runs.
 
-use crate::peers::{self, CompanyInfo};
+use crate::peers::{self, AssetUsd, CompanyInfo};
 use anyhow::{Context, Result};
 use duckdb::{Connection, params};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 pub fn create(path: &Path) -> Result<Connection> {
@@ -18,7 +18,7 @@ pub fn create(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
         "CREATE TABLE companies (cik BIGINT, name VARCHAR, latest_annual_filed VARCHAR, latest_annual_end VARCHAR, latest_annual_accn VARCHAR,
-             sic VARCHAR, sic_description VARCHAR, exchange VARCHAR);
+             sic VARCHAR, sic_description VARCHAR, exchange VARCHAR, primary_ticker VARCHAR);
          CREATE TABLE tickers (ticker VARCHAR, cik BIGINT, title VARCHAR);
          CREATE TABLE facts_stage (
              cik BIGINT, metric VARCHAR, period_end VARCHAR, value DOUBLE, unit VARCHAR,
@@ -35,26 +35,54 @@ pub struct TickerEntry {
     pub title: String,
 }
 
-/// Parses company_tickers.json into a CIK→ticker map, without touching a database. Shared by
-/// `load_tickers` (which also populates the `tickers` table) and anything that just needs the
-/// lookup, such as `llm-eval`'s `--out` CSV.
-pub fn read_ticker_map(path: &Path) -> Result<HashMap<u64, TickerEntry>> {
-    serde_json::from_str::<HashMap<String, TickerEntry>>(&std::fs::read_to_string(path)?)
-        .context("parse company_tickers.json")
-        .map(|m| m.into_values().map(|e| (e.cik_str, e)).collect())
+/// Parses company_tickers.json, preserving file order — a company's tickers normally appear
+/// together, common stock first, so this order is what lets `primary_tickers` pick the right one
+/// (relies on serde_json's `preserve_order` feature, enabled in Cargo.toml: without it, a plain
+/// `HashMap<String, Value>` would scramble the order and `primary_tickers` would pick arbitrarily).
+pub fn read_ticker_entries(path: &Path) -> Result<Vec<TickerEntry>> {
+    let map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(path)?).context("parse company_tickers.json")?;
+    map.into_values().map(|v| serde_json::from_value(v).context("parse company_tickers.json entry")).collect()
 }
 
-/// Loads company_tickers.json; returns each listed CIK's ticker.
+/// Picks one "representative" ticker per CIK from `entries` (already in file order): the first
+/// one whose ticker has no `-` (SEC's convention for preferred shares, warrants, and other share
+/// classes — e.g. `JPM-PD`, `BRK-A`/`BRK-B`), falling back to the very first entry for that CIK if
+/// every one of its tickers has a `-`. This is a display/default choice only — the `tickers`
+/// table still holds every ticker, so a company stays findable by any of them (see queries.js).
+pub fn primary_tickers(entries: &[TickerEntry]) -> HashMap<u64, String> {
+    struct Best {
+        ticker: String,
+        plain: bool,
+    }
+    let mut best: HashMap<u64, Best> = HashMap::new();
+    for e in entries {
+        let plain = !e.ticker.contains('-');
+        match best.get(&e.cik_str) {
+            None => {
+                best.insert(e.cik_str, Best { ticker: e.ticker.clone(), plain });
+            }
+            Some(b) if !b.plain && plain => {
+                best.insert(e.cik_str, Best { ticker: e.ticker.clone(), plain });
+            }
+            _ => {}
+        }
+    }
+    best.into_iter().map(|(cik, b)| (cik, b.ticker)).collect()
+}
+
+/// Loads every entry in company_tickers.json into the `tickers` table (so a company stays
+/// searchable by any of its tickers, not just its representative one), and returns each listed
+/// CIK's representative ticker (see `primary_tickers`), for `companies.primary_ticker` and for
+/// the "is this company listed" checks elsewhere in `ingest`.
 pub fn load_tickers(conn: &Connection, path: &Path) -> Result<HashMap<u64, String>> {
-    let map = read_ticker_map(path)?;
+    let entries = read_ticker_entries(path)?;
     let mut app = conn.appender("tickers")?;
-    let mut tickers = HashMap::new();
-    for e in map.into_values() {
+    for e in &entries {
         app.append_row(params![e.ticker, e.cik_str as i64, e.title])?;
-        tickers.insert(e.cik_str, e.ticker.clone());
     }
     app.flush()?;
-    Ok(tickers)
+    Ok(primary_tickers(&entries))
 }
 
 pub fn finalize(conn: &Connection) -> Result<()> {
@@ -97,34 +125,67 @@ pub fn finalize(conn: &Connection) -> Result<()> {
 }
 
 /// Builds the `peers` table: for every listed company with a recent (within 3 years) annual
-/// value, up to 4 same-industry peers ranked by closeness of total assets (`peers::compute_peers`
-/// — see there for the SIC-widening and asset-ranking rules). Must run after `finalize` (needs
-/// the `summary` view) and after `companies.sic` is populated (needs `--submissions` at ingest).
-/// Returns the number of peer rows written.
-pub fn build_peers(conn: &Connection) -> Result<usize> {
+/// value, up to 4 same-industry peers ranked by closeness of total assets, converted to USD via
+/// `fx_rates` (`fx::load`) so currency never pollutes the comparison — see `peers::compute_peers`
+/// for the SIC-widening, asset-ranking, and near-duplicate rules. Must run after `finalize`
+/// (needs the `summary` view) and after `companies.sic` is populated (needs `--submissions` at
+/// ingest). Returns the number of peer rows written, and how many companies had a total-assets
+/// figure in a currency `fx_rates` had no rate for, grouped by that currency (for `ingest` to
+/// report — CLAUDE.md: a human needs to know what to add to data_static/fx_usd.csv next).
+pub fn build_peers(conn: &Connection, fx_rates: &HashMap<String, f64>) -> Result<(usize, BTreeMap<String, usize>)> {
     conn.execute_batch("CREATE TABLE peers (cik BIGINT, peer_cik BIGINT, rank INTEGER, level VARCHAR, sic_used VARCHAR);")?;
 
     let mut stmt = conn.prepare(
-        "SELECT c.cik, coalesce(c.sic, ''), s.latest_value,
+        "SELECT c.cik, coalesce(c.sic, ''),
+                sa.latest_value, sa.unit, sr.latest_value, sr.unit,
                 EXISTS (SELECT 1 FROM tickers t WHERE t.cik = c.cik) AS listed,
                 EXISTS (SELECT 1 FROM facts_annual f WHERE f.cik = c.cik
                         AND date_diff('day', f.period_end, CURRENT_DATE) <= 1096) AS recent
          FROM companies c
-         LEFT JOIN summary s ON s.cik = c.cik AND s.metric = 'total_assets'
+         LEFT JOIN summary sa ON sa.cik = c.cik AND sa.metric = 'total_assets'
+         LEFT JOIN summary sr ON sr.cik = c.cik AND sr.metric = 'revenue'
          WHERE c.sic IS NOT NULL AND c.sic <> ''",
     )?;
-    let rows: Vec<(u64, String, Option<f64>, bool, bool)> = stmt
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(u64, String, Option<f64>, Option<String>, Option<f64>, Option<String>, bool, bool)> = stmt
         .query_map([], |r| {
-            Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?,
+            ))
         })?
         .collect::<std::result::Result<_, _>>()?;
 
-    let pool: Vec<CompanyInfo> =
-        rows.iter().map(|(cik, sic, assets, ..)| CompanyInfo { cik: *cik, sic: sic.clone(), assets: *assets }).collect();
-    let targets: Vec<CompanyInfo> = rows
+    // Built once per row (not once per use in `pool` and again in `targets`, which would count
+    // an unknown currency twice for any company that's both) so `unknown_currencies` reports
+    // actual company counts.
+    let mut unknown_currencies: BTreeMap<String, usize> = BTreeMap::new();
+    let infos: Vec<CompanyInfo> = rows
         .iter()
-        .filter(|(_, _, _, listed, recent)| *listed && *recent)
-        .map(|(cik, sic, assets, ..)| CompanyInfo { cik: *cik, sic: sic.clone(), assets: *assets })
+        .map(|(cik, sic, av, au, rv, ru, ..)| {
+            let assets_usd = match (av, au) {
+                (Some(v), Some(u)) => Some(match crate::fx::to_usd(fx_rates, *v, u) {
+                    Some(usd) => AssetUsd::Known(usd),
+                    None => {
+                        *unknown_currencies.entry(u.clone()).or_insert(0) += 1;
+                        AssetUsd::UnknownCurrency
+                    }
+                }),
+                _ => None,
+            };
+            let revenue_usd = match (rv, ru) {
+                (Some(v), Some(u)) => crate::fx::to_usd(fx_rates, *v, u),
+                _ => None,
+            };
+            CompanyInfo { cik: *cik, sic: sic.clone(), assets_usd, revenue_usd }
+        })
+        .collect();
+
+    let pool: Vec<CompanyInfo> = infos.clone();
+    let targets: Vec<CompanyInfo> = infos
+        .into_iter()
+        .zip(rows.iter())
+        .filter(|(_, (_, _, _, _, _, _, listed, recent))| *listed && *recent)
+        .map(|(info, _)| info)
         .collect();
 
     let peer_rows = peers::compute_peers(&targets, &pool);
@@ -133,7 +194,7 @@ pub fn build_peers(conn: &Connection) -> Result<usize> {
         app.append_row(params![p.cik as i64, p.peer_cik as i64, p.rank, p.level, p.sic_used])?;
     }
     app.flush()?;
-    Ok(peer_rows.len())
+    Ok((peer_rows.len(), unknown_currencies))
 }
 
 pub fn export_parquet(conn: &Connection, dir: &Path) -> Result<()> {
@@ -142,9 +203,9 @@ pub fn export_parquet(conn: &Connection, dir: &Path) -> Result<()> {
     conn.execute_batch(&format!(
         "COPY (SELECT * FROM growth ORDER BY cik, metric, period_end) TO '{d}/growth.parquet' (FORMAT PARQUET);
          COPY (SELECT * FROM summary ORDER BY cik, metric) TO '{d}/summary.parquet' (FORMAT PARQUET);
-         COPY (SELECT t.ticker, c.cik, c.name, c.sic, c.sic_description, c.exchange FROM companies c
-               LEFT JOIN tickers t ON t.cik = c.cik
-               ORDER BY c.cik, t.ticker) TO '{d}/companies.parquet' (FORMAT PARQUET);
+         COPY (SELECT c.primary_ticker AS ticker, c.cik, c.name, c.sic, c.sic_description, c.exchange FROM companies c
+               ORDER BY c.cik) TO '{d}/companies.parquet' (FORMAT PARQUET);
+         COPY (SELECT ticker, cik FROM tickers ORDER BY cik, ticker) TO '{d}/tickers.parquet' (FORMAT PARQUET);
          COPY (SELECT * FROM peers ORDER BY cik, rank) TO '{d}/peers.parquet' (FORMAT PARQUET);"
     ))?;
     Ok(())
@@ -266,8 +327,8 @@ mod tests {
         let conn = create(&path).unwrap();
         let recent_end = (chrono::Utc::now().date_naive() - chrono::Duration::days(100)).to_string();
         conn.execute_batch(
-            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, '3571', 'x', 'Nasdaq');
-             INSERT INTO companies VALUES (2, 'B', NULL, NULL, NULL, '3571', 'x', 'Nasdaq');
+            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', 'AAA');
+             INSERT INTO companies VALUES (2, 'B', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', 'BBB');
              INSERT INTO tickers VALUES ('AAA', 1, 'A');
              INSERT INTO tickers VALUES ('BBB', 2, 'B');",
         )
@@ -285,8 +346,10 @@ mod tests {
             app.flush().unwrap();
         }
         finalize(&conn).unwrap();
-        let n = build_peers(&conn).unwrap();
+        let fx_rates = crate::fx::load(Path::new("/nonexistent")).unwrap(); // USD only
+        let (n, unknown) = build_peers(&conn, &fx_rates).unwrap();
         assert_eq!(n, 2, "each of the 2 companies gets exactly 1 peer: the other");
+        assert!(unknown.is_empty(), "both companies report in USD, a known rate");
 
         let rows: Vec<(i64, i64, i32, String, String)> = conn
             .prepare("SELECT cik, peer_cik, rank, level, sic_used FROM peers ORDER BY cik")
@@ -305,6 +368,50 @@ mod tests {
         let _ = std::fs::remove_file(path.with_extension("duckdb.wal"));
     }
 
+    /// `build_peers` must convert each company's total assets to USD with `fx_rates` before
+    /// `peers::compute_peers` ever compares them (not raw nominal figures), and must count a
+    /// company whose currency isn't in `fx_rates` exactly once under that currency, not once per
+    /// internal use of its `CompanyInfo` (the `pool`/`targets` double-count this fixes directly).
+    #[test]
+    fn build_peers_converts_to_usd_and_counts_unknown_currencies_once_each() {
+        let path = std::env::temp_dir().join(format!("edgar_db_peers_fx_test_{}.duckdb", std::process::id()));
+        let conn = create(&path).unwrap();
+        let recent_end = (chrono::Utc::now().date_naive() - chrono::Duration::days(100)).to_string();
+        conn.execute_batch(
+            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', 'AAA');
+             INSERT INTO companies VALUES (2, 'B', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', 'BBB');
+             INSERT INTO tickers VALUES ('AAA', 1, 'A');
+             INSERT INTO tickers VALUES ('BBB', 2, 'B');",
+        )
+        .unwrap();
+        {
+            let mut app = conn.appender("facts_stage").unwrap();
+            // cik 1: 1000 USD. cik 2: 100000 JPY, no JPY rate below — nominally far from 1000,
+            // but at the real-world-ish rate it would be converted to, it'd be much closer than
+            // its raw number suggests; either way, it must land as UnknownCurrency, not crash or
+            // silently compare as if JPY and USD were the same unit.
+            app.append_row(params![
+                1i64, "total_assets", recent_end, 1000.0, "USD", "us-gaap", "Assets", recent_end, "a1", "priority"
+            ])
+            .unwrap();
+            app.append_row(params![
+                2i64, "total_assets", recent_end, 100_000.0, "JPY", "us-gaap", "Assets", recent_end, "b1", "priority"
+            ])
+            .unwrap();
+            app.flush().unwrap();
+        }
+        finalize(&conn).unwrap();
+        let fx_rates = crate::fx::load(Path::new("/nonexistent")).unwrap(); // USD only, no JPY rate
+        let (n, unknown) = build_peers(&conn, &fx_rates).unwrap();
+        assert_eq!(n, 2, "unknown-currency companies are still usable peers, just ranked last");
+        assert_eq!(unknown.get("JPY"), Some(&1), "exactly one company (cik 2) has an unrated currency");
+        assert_eq!(unknown.len(), 1);
+
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("duckdb.wal"));
+    }
+
     /// `write_meta` must report the real company count and a `generated_at` that actually
     /// parses as RFC 3339 — the site's "data as of" line reads both straight from this file.
     #[test]
@@ -312,9 +419,9 @@ mod tests {
         let path = std::env::temp_dir().join(format!("edgar_meta_test_{}.duckdb", std::process::id()));
         let conn = create(&path).unwrap();
         conn.execute_batch(
-            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, NULL, NULL, NULL);
-             INSERT INTO companies VALUES (2, 'B', NULL, NULL, NULL, NULL, NULL, NULL);
-             INSERT INTO companies VALUES (3, 'C', NULL, NULL, NULL, NULL, NULL, NULL);",
+            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+             INSERT INTO companies VALUES (2, 'B', NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+             INSERT INTO companies VALUES (3, 'C', NULL, NULL, NULL, NULL, NULL, NULL, NULL);",
         )
         .unwrap();
 
@@ -332,20 +439,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `read_ticker_map` is the DB-free half of `load_tickers` — `llm-eval --out` uses it to
-    /// label rows with a ticker without opening (or needing) a database.
+    /// `read_ticker_entries` is the DB-free half of `load_tickers` — `llm-eval --out` uses it
+    /// (via `primary_tickers`) to label rows with a ticker without opening (or needing) a database.
     #[test]
-    fn read_ticker_map_parses_without_a_database() {
+    fn read_ticker_entries_parses_without_a_database() {
         let path = std::env::temp_dir().join(format!("edgar_tickers_test_{}.json", std::process::id()));
         std::fs::write(
             &path,
             r#"{"0":{"cik_str":320193,"ticker":"AAPL","title":"Apple Inc."},"1":{"cik_str":1750,"ticker":"AIR","title":"AAR CORP"}}"#,
         )
         .unwrap();
-        let map = read_ticker_map(&path).unwrap();
-        assert_eq!(map.len(), 2);
-        assert_eq!(map[&320193].ticker, "AAPL");
-        assert_eq!(map[&1750].ticker, "AIR");
+        let entries = read_ticker_entries(&path).unwrap();
+        assert_eq!(entries.len(), 2);
+        let map = primary_tickers(&entries);
+        assert_eq!(map[&320193], "AAPL");
+        assert_eq!(map[&1750], "AIR");
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn entry(cik: u64, ticker: &str) -> TickerEntry {
+        TickerEntry { cik_str: cik, ticker: ticker.to_string(), title: String::new() }
+    }
+
+    /// The bug this fixes: JPM's only entry left in `primary_tickers`'s output used to be
+    /// whichever of its tickers an unordered HashMap happened to keep, which could be the
+    /// preferred-share ticker `JPM-PD` instead of the common-stock `JPM` — so searching "JPM"
+    /// found nothing. A dash-free ticker, if one of this CIK's entries has one, must always win.
+    #[test]
+    fn primary_tickers_prefers_a_dash_free_ticker_over_a_later_or_earlier_dashed_one() {
+        // JPM-PD (preferred) appears before JPM (common) in file order — JPM must still win.
+        let before = primary_tickers(&[entry(19617, "JPM-PD"), entry(19617, "JPM")]);
+        assert_eq!(before[&19617], "JPM");
+        // And with the dash-free one first, it still wins (not a fluke of ordering).
+        let after = primary_tickers(&[entry(19617, "JPM"), entry(19617, "JPM-PD")]);
+        assert_eq!(after[&19617], "JPM");
+    }
+
+    /// When every ticker for a CIK contains a `-` (e.g. Berkshire's BRK-A/BRK-B, both share
+    /// classes of common stock, not a preferred/common split), there's no dash-free option to
+    /// prefer — the first one in file order is used, deterministically.
+    #[test]
+    fn primary_tickers_falls_back_to_the_first_entry_when_all_are_dashed() {
+        let map = primary_tickers(&[entry(1067983, "BRK-A"), entry(1067983, "BRK-B")]);
+        assert_eq!(map[&1067983], "BRK-A");
     }
 }
