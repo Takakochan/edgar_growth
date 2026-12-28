@@ -276,10 +276,29 @@ pub fn derive_q4(quarters: &[QuarterPoint], annual: &[facts::Point], metric: &Me
     if metric.per_share {
         return Vec::new();
     }
+    // dedupe_annual sorts by end, so this walks fiscal years in order; a gap to the *previous*
+    // fiscal year's end that isn't a normal 350-380 day year means the company changed its
+    // fiscal year-end right around here (TASKS.md Q9b, e.g. cik 1136711's real history: a
+    // Sept-30 fiscal year through 2011-09-30, then 2011-12-31 only 92 days later, then
+    // 2012-09-30 only 275 days after that, before settling into a clean Dec-31 year from
+    // 2013-12-31 on). Deriving Q4 as "annual minus Q1-Q3" assumes a normal year; across a
+    // transition it would subtract three quarters that don't actually sum to anything
+    // meaningful for that annual figure, which is exactly what produced real ttm_wrong/
+    // yoy_wrong FAILs against the full dataset (TASKS.md Q9 investigation) — rather than derive
+    // a wrong Q4, skip the fiscal year entirely (same policy as any other fiscal year whose Q4
+    // can't be cleanly resolved); directly-reported quarters are untouched, since extract_quarterly
+    // never goes through this function at all. The very first fiscal year in a company's history
+    // has no previous point to compare against, so it's never skipped on this basis alone.
     let annual = dedupe_annual(annual);
     let by_end: BTreeMap<NaiveDate, &QuarterPoint> = quarters.iter().map(|q| (q.end, q)).collect();
     let mut out = Vec::new();
+    let mut prev_end: Option<NaiveDate> = None;
     for a in &annual {
+        let skip_fiscal_year_change = prev_end.is_some_and(|p| !(350..=380).contains(&(a.end - p).num_days()));
+        prev_end = Some(a.end);
+        if skip_fiscal_year_change {
+            continue;
+        }
         let Some((&q3_end, &q3)) =
             by_end.range(..a.end).rev().find(|&(&end, _)| (80..=100).contains(&(a.end - end).num_days()))
         else {
@@ -831,6 +850,40 @@ mod tests {
 
         let labeled = label_fiscal_quarters(&quarters, &annual, by_key("revenue").unwrap());
         assert_eq!(labeled.len(), 4, "Q1-Q3 must not be recovered twice just because two annual points resolved to the same chain");
+    }
+
+    /// A real fiscal-year-end change (TASKS.md Q9b, modeled on cik 1136711's actual history:
+    /// a Sept-30 fiscal year, then a short stub year ending 2011-12-31 only 92 days later, then
+    /// a further 275-day stub back to Sept before settling into a clean Dec-31 year) must not
+    /// get a derived Q4 for the irregular transition year — "annual minus Q1-Q3" assumes a
+    /// normal 350-380 day year, and subtracting three quarters that don't actually belong to that
+    /// annual total produced real ttm_wrong/yoy_wrong FAILs against the full dataset. The clean
+    /// year before the transition, and the clean year once the new calendar settles, must still
+    /// resolve normally — only the irregular gap itself is skipped.
+    #[test]
+    fn derive_q4_skips_a_fiscal_year_end_change_but_resolves_the_years_either_side() {
+        let quarters = vec![
+            // Chain for the Sept-year's close on 2022-12-31 (a stand-in for 1136711's own first
+            // stable year before its transition).
+            qp("2022-01-01", "2022-03-31", 8.0),
+            qp("2022-04-01", "2022-06-30", 9.0),
+            qp("2022-07-01", "2022-09-30", 11.0),
+            // Chain for the new Dec-year's close on 2024-03-31, once the new calendar is settled.
+            qp("2023-04-01", "2023-06-30", 12.0),
+            qp("2023-07-01", "2023-09-30", 13.0),
+            qp("2023-10-01", "2023-12-31", 14.0),
+        ];
+        // 2022-12-31 -> 2023-03-31 is only 90 days (the irregular transition); 2023-03-31 ->
+        // 2024-03-31 is a normal 366 days (the new calendar, once settled).
+        let annual = vec![ann("2022-12-31", 100.0), ann("2023-03-31", 200.0), ann("2024-03-31", 300.0)];
+
+        let mut q4 = derive_q4(&quarters, &annual, by_key("revenue").unwrap());
+        q4.sort_by_key(|p| p.end);
+        assert_eq!(q4.len(), 2, "the irregular transition year (2023-03-31) must not get a derived Q4");
+        assert_eq!(q4[0].end, NaiveDate::from_ymd_opt(2022, 12, 31).unwrap());
+        assert_eq!(q4[0].value, 100.0 - (8.0 + 9.0 + 11.0));
+        assert_eq!(q4[1].end, NaiveDate::from_ymd_opt(2024, 3, 31).unwrap());
+        assert_eq!(q4[1].value, 300.0 - (12.0 + 13.0 + 14.0));
     }
 
     /// 10-Q and 10-K instant facts (no start) merge into one series; a 10-K's own total_assets
