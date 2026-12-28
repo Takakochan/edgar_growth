@@ -135,7 +135,7 @@ jobs:
             echo
             echo '```'
             grep -E \
-              '^(pass 1:|skip reasons:|  [0-9]+: |  e\.g\. |  [a-z_]+: asked LLM|xbrl:|LLM:|LLM disabled|asking |peers:)' \
+              '^(pass 1:|skip reasons:|  [0-9]+: |  e\.g\. |  [a-z_]+: asked LLM|xbrl:|LLM:|LLM disabled|asking |peers:|revenue \(bank fallback\):|  [a-z_]+: [0-9]+ compan|    e\.g\. )' \
               data/ingest.log || echo "(no summary lines found — see the Ingest step log)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

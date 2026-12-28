@@ -243,6 +243,9 @@ fn ingest(a: IngestArgs) -> Result<()> {
     // TASKS.md R3: companies whose revenue came from the bank-revenue fallback, by method —
     // for later counting (R4), alongside the per-point `source` column in facts_annual.
     let mut bank_revenue_methods: BTreeMap<&'static str, usize> = BTreeMap::new();
+    // TASKS.md R4: up to 5 (company, latest value, unit) examples per method, for the human
+    // report after a full-data run.
+    let mut bank_revenue_examples: BTreeMap<&'static str, Vec<(String, f64, String)>> = BTreeMap::new();
     let mut fetcher: Option<xbrl::Fetcher> = None;
     let (mut xbrl_cached, mut xbrl_fetched, mut xbrl_failed, mut xbrl_known_missing) = (0usize, 0usize, 0usize, 0usize);
     let mut xbrl_failed_cache = xbrl::FailedCache::load(&a.xbrl_cache)?;
@@ -360,6 +363,15 @@ fn ingest(a: IngestArgs) -> Result<()> {
                             for (method, method_pts) in by_method {
                                 points += method_pts.len();
                                 *bank_revenue_methods.entry(method).or_insert(0) += 1;
+                                // TASKS.md R4: a human report needs a few examples (company,
+                                // amount) per method, not just a count — the latest year's
+                                // point is the one worth showing.
+                                let examples = bank_revenue_examples.entry(method).or_default();
+                                if examples.len() < 5 {
+                                    if let Some(latest) = method_pts.iter().max_by_key(|p| p.end) {
+                                        examples.push((f.entity_name.clone(), latest.value, latest.unit.clone()));
+                                    }
+                                }
                                 append_points(&mut facts_app, cik, m.key, method, &method_pts)?;
                             }
                             continue;
@@ -423,7 +435,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
         }
         eprintln!("xbrl: {xbrl_fetched} from SEC, {xbrl_cached} from cache, {xbrl_known_missing} skipped (known missing), {xbrl_failed} failed");
         print_llm_stats(&asked_llm, &llm_disabled_none);
-        print_bank_revenue_methods(&bank_revenue_methods);
+        print_bank_revenue_methods(&bank_revenue_methods, &bank_revenue_examples);
         return Ok(());
     }
 
@@ -504,7 +516,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
     }
     eprintln!("xbrl: {xbrl_fetched} from SEC, {xbrl_cached} from cache, {xbrl_known_missing} skipped (known missing), {xbrl_failed} failed");
     print_llm_stats(&asked_llm, &llm_disabled_none);
-    print_bank_revenue_methods(&bank_revenue_methods);
+    print_bank_revenue_methods(&bank_revenue_methods, &bank_revenue_examples);
     Ok(())
 }
 
@@ -544,15 +556,23 @@ fn print_llm_stats(asked_llm: &BTreeMap<&'static str, usize>, llm_disabled_none:
 }
 
 /// TASKS.md R3/R4: how many companies got `revenue` from `facts::bank_revenue_fallback`, by
-/// method — a durable, queryable record of the same breakdown also lives in `facts_annual.source`
-/// for each point, but this gives a quick per-run count without a database query.
-fn print_bank_revenue_methods(bank_revenue_methods: &BTreeMap<&'static str, usize>) {
+/// method, plus up to 5 (company, latest value, unit) examples per method — a durable,
+/// queryable record of the same breakdown also lives in `facts_annual.source` for each point,
+/// but this gives a human-readable report straight from the ingest log, no database query
+/// needed (R4's acceptance criterion: "方法ごとの会社数と、それぞれ5社ずつの例").
+fn print_bank_revenue_methods(
+    bank_revenue_methods: &BTreeMap<&'static str, usize>,
+    bank_revenue_examples: &BTreeMap<&'static str, Vec<(String, f64, String)>>,
+) {
     if bank_revenue_methods.is_empty() {
         return;
     }
     eprintln!("revenue (bank fallback):");
     for (method, count) in bank_revenue_methods {
         eprintln!("  {method}: {count} compan{}", if *count == 1 { "y" } else { "ies" });
+        for (company, value, unit) in bank_revenue_examples.get(method).into_iter().flatten() {
+            eprintln!("    e.g. {company}: {value} {unit}");
+        }
     }
 }
 
