@@ -99,8 +99,9 @@ const el = (id) => document.getElementById(id);
 
 // ---- Search -----------------------------------------------------------
 
-async function runSearch(q) {
-  const resultsEl = el("search-results");
+/// Shared by the top search box (picks a new anchor company) and the "+ Add" panel (appends one
+/// company to the current comparison) — only what happens on click differs (`onSelect`).
+async function runSearch(q, resultsEl, onSelect) {
   resultsEl.innerHTML = "";
   if (!q.trim()) return;
   const sql = fill(QUERIES.search, { q: escapeSqlString(q.trim()) });
@@ -109,39 +110,63 @@ async function runSearch(q) {
     const li = document.createElement("li");
     li.className = "search-result";
     li.textContent = `${r.ticker} — ${r.name}`;
-    li.addEventListener("click", () => selectCompany(r));
+    li.addEventListener("click", () => onSelect(r));
     resultsEl.appendChild(li);
   }
 }
 
+/// Picking a company from the top search box always replaces the current comparison: that
+/// company plus up to 4 same-industry peers. There is no separate "Clear" — re-searching is it.
 async function selectCompany(row) {
   const cik = assertPlainInt(row.cik, "cik");
   el("search-results").innerHTML = "";
   el("search-input").value = "";
-  if (selected.some((c) => c.cik === cik)) return;
-  if (selected.length >= MAX_COMPANIES) return;
+  await setAnchorCompany(cik, row.name, row.ticker);
+}
 
-  const isFirst = selected.length === 0;
-  selected.push({ cik, name: row.name, ticker: row.ticker });
-
-  if (isFirst) {
-    // The anchor company: auto-fill up to 4 peers.
-    const peerRows = rowsOf(await conn.query(fill(QUERIES.peers, { cik })));
-    for (const p of peerRows) {
-      if (selected.length >= MAX_COMPANIES) break;
-      const peerCik = assertPlainInt(p.cik, "peer cik");
-      selected.push({ cik: peerCik, name: p.name, ticker: p.ticker });
-      peerInfo.set(peerCik, { level: p.level, sic_used: p.sic_used });
-    }
-    await showIndustryLabel(cik);
+async function setAnchorCompany(cik, name, ticker) {
+  selected = [{ cik, name, ticker }];
+  peerInfo = new Map();
+  const peerRows = rowsOf(await conn.query(fill(QUERIES.peers, { cik })));
+  for (const p of peerRows) {
+    if (selected.length >= MAX_COMPANIES) break;
+    const peerCik = assertPlainInt(p.cik, "peer cik");
+    selected.push({ cik: peerCik, name: p.name, ticker: p.ticker });
+    peerInfo.set(peerCik, { level: p.level, sic_used: p.sic_used });
   }
+  await showIndustryLabel(cik);
+  updateUrl(true);
   await refresh();
+}
+
+/// "+ Add": appends one company to the current comparison (no peer auto-fill, no reset), up to
+/// MAX_COMPANIES, then closes the add panel.
+function addCompany(row) {
+  const cik = assertPlainInt(row.cik, "cik");
+  closeAddPanel();
+  if (selected.some((c) => c.cik === cik) || selected.length >= MAX_COMPANIES) return;
+  selected.push({ cik, name: row.name, ticker: row.ticker });
+  updateUrl(true);
+  refresh();
 }
 
 function removeCompany(cik) {
   selected = selected.filter((c) => c.cik !== cik);
   peerInfo.delete(cik);
+  updateUrl(true);
   refresh();
+}
+
+function openAddPanel() {
+  if (selected.length >= MAX_COMPANIES) return;
+  el("add-company-panel").hidden = false;
+  el("add-search-input").focus();
+}
+
+function closeAddPanel() {
+  el("add-company-panel").hidden = true;
+  el("add-search-input").value = "";
+  el("add-search-results").innerHTML = "";
 }
 
 async function showIndustryLabel(anchorCik) {
@@ -153,6 +178,88 @@ async function showIndustryLabel(anchorCik) {
   }
   const { sic, sic_description } = rows[0];
   labelEl.textContent = `Same industry: SIC ${sic}${sic_description ? " " + sic_description : ""}`;
+}
+
+function showNotice(msg) {
+  el("notice").textContent = msg;
+}
+function clearNotice() {
+  el("notice").textContent = "";
+}
+
+// ---- URL state (?t=TICKER,TICKER,...) -------------------------------------
+//
+// The companies being compared live in the URL as their representative tickers (never a cik —
+// those are an implementation detail, not something to paste into a link), so a shared link and
+// the browser's own back/forward both restore a comparison. The selected metric is deliberately
+// NOT part of this: switching comparisons must never reset it.
+
+function currentTickers() {
+  return selected.map((c) => c.ticker).filter(Boolean);
+}
+
+function updateUrl(push) {
+  const url = new URL(location.href);
+  const tickers = currentTickers();
+  if (tickers.length > 0) url.searchParams.set("t", tickers.join(","));
+  else url.searchParams.delete("t");
+  if (push) history.pushState({}, "", url);
+  else history.replaceState({}, "", url);
+}
+
+/// Reads `?t=...` from the current URL and makes it the comparison. An unknown ticker (not the
+/// representative ticker of any company we hold) is skipped and reported via `showNotice`, never
+/// thrown — a shared link that's gone half-stale should still show whatever still resolves.
+async function restoreFromUrl() {
+  const raw = new URL(location.href).searchParams.get("t") ?? "";
+  const wanted = raw
+    .split(",")
+    .map((t) => t.trim().toUpperCase())
+    .filter(Boolean);
+
+  try {
+    if (wanted.length === 0) {
+      selected = [];
+      peerInfo = new Map();
+      el("industry-label").textContent = "";
+      clearNotice();
+      await refresh();
+      return;
+    }
+
+    const inList = wanted.map((t) => `'${escapeSqlString(t)}'`).join(",");
+    const rows = rowsOf(await conn.query(fill(QUERIES.byTickers, { tickers: inList })));
+    const byTicker = new Map(rows.map((r) => [r.ticker.toUpperCase(), r]));
+
+    const found = [];
+    const unknown = [];
+    const seenCiks = new Set();
+    for (const t of wanted) {
+      const r = byTicker.get(t);
+      if (!r) {
+        unknown.push(t);
+        continue;
+      }
+      const cik = assertPlainInt(r.cik, "cik");
+      if (seenCiks.has(cik)) continue; // the same company listed twice under different tickers
+      seenCiks.add(cik);
+      found.push({ cik, name: r.name, ticker: r.ticker });
+    }
+
+    selected = found.slice(0, MAX_COMPANIES);
+    peerInfo = new Map(); // provenance (which peer badge, at what SIC level) isn't recoverable from a URL
+    if (selected.length > 0) await showIndustryLabel(selected[0].cik);
+    else el("industry-label").textContent = "";
+
+    if (unknown.length > 0) {
+      showNotice(`Unknown ticker${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")} — skipped.`);
+    } else {
+      clearNotice();
+    }
+    await refresh();
+  } finally {
+    updateUrl(false); // normalize (drop duplicates/unknowns/over-the-cap tickers) without a new history entry
+  }
 }
 
 // ---- Rendering ----------------------------------------------------------
@@ -169,6 +276,9 @@ function renderChips() {
     chip.querySelector("button").addEventListener("click", () => removeCompany(c.cik));
     chipsEl.appendChild(chip);
   }
+  const addBtn = el("add-company-btn");
+  addBtn.disabled = selected.length >= MAX_COMPANIES;
+  if (addBtn.disabled) closeAddPanel();
 }
 
 const fmtValue = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
@@ -335,8 +445,15 @@ async function loadMeta() {
     const res = await fetch(new URL("data/meta.json", document.baseURI));
     if (!res.ok) return;
     const meta = await res.json();
-    const date = new Date(meta.generated_at);
-    el("meta-line").textContent = `Data updated ${date.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })} · ${meta.company_count.toLocaleString()} companies`;
+    const dateStr = new Date(meta.generated_at).toLocaleDateString(undefined, {
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    });
+    // A site-only redeploy (.github/workflows/deploy-site.yml) that found no meta.json on the
+    // release falls back to one with just a date (the release's publish date), no company_count.
+    el("meta-line").textContent =
+      meta.company_count != null ? `Data updated ${dateStr} · ${meta.company_count.toLocaleString()} companies` : `Data updated ${dateStr}`;
   } catch {
     // meta.json is informational only — the page still works without it.
   }
@@ -354,8 +471,19 @@ async function main() {
   el("search-input").addEventListener("input", (e) => {
     clearTimeout(debounceTimer);
     const q = e.target.value;
-    debounceTimer = setTimeout(() => runSearch(q), 150);
+    debounceTimer = setTimeout(() => runSearch(q, el("search-results"), selectCompany), 150);
   });
+
+  el("add-company-btn").addEventListener("click", () => openAddPanel());
+  let addDebounceTimer = null;
+  el("add-search-input").addEventListener("input", (e) => {
+    clearTimeout(addDebounceTimer);
+    const q = e.target.value;
+    addDebounceTimer = setTimeout(() => runSearch(q, el("add-search-results"), addCompany), 150);
+  });
+
+  await restoreFromUrl();
+  window.addEventListener("popstate", () => restoreFromUrl());
 
   const metricSelect = el("metric-select");
   for (const m of METRICS) {

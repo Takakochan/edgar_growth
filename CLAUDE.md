@@ -427,6 +427,41 @@ nightly の "site queries" が Python の `duckdb` が無くて落ちた件も�
 - README の「Dev loop」節に `pip install -r scripts/requirements.txt` を追記し、
   「GitHub Actions setup」の手順一覧も新しいステップ順に合わせて更新。
 
+画面（site/）の検索・比較の操作を変更した（ユーザー指示、2026-12-28）：
+- 上の検索欄で会社を選ぶと、比較を常にリセットする（`setAnchorCompany()`。選んだ会社＋同業
+  最大4社で作り直す。Clear ボタンは作っていない）。比較に足すだけの操作として「+ Add」ボタンを
+  新設：押すと検索パネルが開き、選ぶと `addCompany()` が（重複・5社上限チェックの上）現在の
+  比較に1社追記するだけで、既存の選択はリセットしない。両方とも同じ `runSearch(q, resultsEl,
+  onSelect)` を共有し、呼び出し側だけ出し分ける。
+- 見ている会社を `?t=TICKER,TICKER,...`（代表のティッカー、`companies.ticker`）として URL に持つ
+  ようにした。比較が変わるたびに `updateUrl(push)` が `history.pushState`/`replaceState` を呼び、
+  ページ読み込み時と `popstate`（戻る・進む）で `restoreFromUrl()` が URL から比較を作り直す。
+  `site/queries.js` に `byTickers`（代表のティッカーの一覧から会社を引く）を新設し、
+  `scripts/test_site_queries.py` に対応するチェック（`byTickers` 自体、および未知のティッカーが
+  黙って外れることを確認する `by_tickers_skips_unknown`）を追加した。URL に知らないティッカーが
+  あれば、見つかった会社だけ読み込み、`#notice` に短い注意（"Unknown ticker: ... — skipped."）を
+  出す。`restoreFromUrl()` の最後で必ず `updateUrl(false)`（履歴を増やさず URL を正規化）を呼び、
+  重複・未知・上限超えのティッカーを URL からも落とす。
+- 指標の選択（`currentMetric`）は、比較を変える3つの操作（上の検索・+Add・×で外す・URL 復元）の
+  どれでも触っていないので、切り替えても残る。
+- ブラウザで実際に動かして確認（`python3 -m http.server -d site`、loop.sh の
+  `data/loop_export` を `site/data` にコピー）：AAPL 選択→同業なし（5社フィクスチャは業種が
+  バラバラなので想定通り）、+Add で MSFT 追記（AAPL は残る）、指標を Net income に変更、上の検索で
+  TSM を選ぶと比較が TSM 1社にリセットされる一方 Metric は Net income のまま、ブラウザの「戻る」
+  で `?t=AAPL,MSFT` に戻り表・グラフも復元、`?t=AAPL,NOPEXYZ` を直接開くと AAPL だけ読み込まれ
+  "Unknown ticker: NOPEXYZ — skipped." が出て URL は `?t=AAPL` に正規化される——をすべて確認した。
+  コンソールエラーなし。
+- `.github/workflows/deploy-site.yml`（新規、`workflow_dispatch` のみ）を追加：
+  `check_protected.sh` を最初に回したあと、`data-latest` リリースから Parquet と `meta.json` を
+  `gh release download` で取得し（`meta.json` は今の nightly.yml では `out/*.parquet` しか
+  アップロードしていないため、実際には毎回「無い」側の分岐を通る）、無ければ
+  `gh release view --json publishedAt` でリリースの公開日時だけを持つ `meta.json` を作る。
+  ファイルサイズを 25MiB 未満か確認（nightly.yml と同じチェック）したあと、nightly.yml と同じ
+  手順で Cloudflare Pages にデプロイする。データの取り込みや loop.sh は回さない。
+  `site/app.js` の `loadMeta()` を、`company_count` が無い `meta.json` でも日付だけの行
+  （"Data updated ..."、会社数は省略）を出すように直した（この新しい合成 meta.json のため）。
+  README に「Redeploying just the site」節を追加。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。

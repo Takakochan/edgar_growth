@@ -35,7 +35,7 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     queries = load_queries(repo_root / "site" / "queries.js")
 
-    expected_keys = {"search", "company", "peers", "metricsTable", "series"}
+    expected_keys = {"search", "company", "peers", "metricsTable", "series", "byTickers"}
     missing = expected_keys - queries.keys()
     if missing:
         print(f"FAIL: site/queries.js is missing quer{'y' if len(missing) == 1 else 'ies'}: {sorted(missing)}", file=sys.stderr)
@@ -58,6 +58,7 @@ def main() -> int:
         ("peers", queries["peers"].replace("{cik}", str(AAPL_CIK)), False),
         ("metricsTable", queries["metricsTable"].replace("{ciks}", f"{AAPL_CIK},{MSFT_CIK}"), True),
         ("series", queries["series"].replace("{metric}", "revenue").replace("{ciks}", f"{AAPL_CIK},{MSFT_CIK}"), True),
+        ("byTickers", queries["byTickers"].replace("{tickers}", "'AAPL','MSFT'"), True),
     ]
 
     failed = 0
@@ -95,6 +96,20 @@ def main() -> int:
             failed += 1
         else:
             print(f"ok    search_by_secondary_ticker: 'JPM-PD' finds cik {JPM_CIK}, shown as JPM")
+
+    # byTickers (app.js's ?t=... URL restore) must find companies by their representative ticker
+    # and simply omit anything that isn't one — never raise, never match the wrong company.
+    by_tickers_mixed = queries["byTickers"].replace("{tickers}", "'AAPL','MSFT','NOPE'")
+    rows = con.execute(by_tickers_mixed).fetchall()
+    ciks_found = {r[0] for r in rows}
+    if ciks_found != {AAPL_CIK, MSFT_CIK}:
+        print(
+            f"FAIL  by_tickers_skips_unknown: expected exactly {{{AAPL_CIK}, {MSFT_CIK}}}, got {ciks_found}",
+            file=sys.stderr,
+        )
+        failed += 1
+    else:
+        print("ok    by_tickers_skips_unknown: AAPL/MSFT found, NOPE silently absent")
 
     if failed:
         print(f"site queries: {failed} failed", file=sys.stderr)

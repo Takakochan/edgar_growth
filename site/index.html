@@ -19,11 +19,20 @@
       <input id="search-input" type="text" placeholder="Search by ticker or company name…" autocomplete="off" />
       <ul id="search-results" class="search-results"></ul>
       <p id="status" class="status"></p>
+      <p id="notice" class="notice" role="status"></p>
     </section>
 
     <section class="selection-section">
       <p id="industry-label" class="industry-label"></p>
-      <div id="company-chips" class="company-chips"></div>
+      <div class="company-chips-row">
+        <div id="company-chips" class="company-chips"></div>
+        <button type="button" id="add-company-btn" class="add-company-btn">+ Add</button>
+      </div>
+      <div id="add-company-panel" class="add-company-panel" hidden>
+        <label for="add-search-input" class="visually-hidden">Add another company</label>
+        <input id="add-search-input" type="text" placeholder="Add a company…" autocomplete="off" />
+        <ul id="add-search-results" class="search-results"></ul>
+      </div>
     </section>
 
     <section class="table-section">

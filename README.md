@@ -147,6 +147,15 @@ Setup:
 
 Outputs: `tag_map.csv` committed to the repo, Parquet files on the `data-latest` release.
 
+### Redeploying just the site
+
+If you only changed something under `site/` (not the data), `.github/workflows/deploy-site.yml` is
+faster than waiting on (or re-running) the full nightly job: it runs `check_protected.sh`, pulls
+the Parquet and `meta.json` already sitting on the `data-latest` release (no SEC download, no
+`loop.sh`, no ingest), and deploys `site/` to Cloudflare Pages the same way nightly.yml does. Run it
+by hand from Actions → deploy-site → Run workflow. It needs the same `CLOUDFLARE_API_TOKEN` /
+`CLOUDFLARE_ACCOUNT_ID` secrets as nightly.yml; no other setup.
+
 `tests/fixtures/` (companyfacts JSON for the `tests/expected.csv` companies, TSM's XBRL instance
 document under `tests/fixtures/xbrl/`, and 5 small hand-written submissions.json files under
 `tests/fixtures/submissions/`) is committed rather than rebuilt in CI — it's 32 MB, under the

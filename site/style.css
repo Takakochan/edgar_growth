@@ -62,6 +62,8 @@ header h1 { margin-bottom: 0.25rem; font-size: 1.5rem; }
 .search-result:hover, .search-result:focus { background: var(--bg-muted); }
 
 .status { color: var(--text-muted); font-size: 0.9rem; }
+.notice { color: #b45309; font-size: 0.9rem; }
+.notice:empty { display: none; }
 
 .selection-section { margin-bottom: 1.5rem; }
 
@@ -69,6 +71,35 @@ header h1 { margin-bottom: 0.25rem; font-size: 1.5rem; }
   color: var(--text-muted);
   font-size: 0.9rem;
   margin: 0 0 0.5rem;
+}
+
+.company-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.add-company-btn {
+  border: 1px dashed var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 0.3rem 0.8rem;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.add-company-btn:hover { background: var(--bg-muted); color: var(--text); }
+.add-company-btn:disabled { opacity: 0.5; cursor: default; }
+.add-company-btn:disabled:hover { background: var(--bg); color: var(--text-muted); }
+
+.add-company-panel { position: relative; margin-top: 0.5rem; max-width: 24rem; }
+#add-search-input {
+  width: 100%;
+  font-size: 0.95rem;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
 }
 
 .company-chips { display: flex; flex-wrap: wrap; gap: 0.5rem; }

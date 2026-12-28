@@ -1,0 +1,73 @@
+name: deploy-site
+
+# Redeploys only site/ (index.html, app.js, style.css, queries.js) to Cloudflare Pages, using
+# whatever Parquet nightly.yml last published to the "data-latest" release. For a screen-only
+# fix: no need to wait for (or trigger) a full SEC re-ingest just to see it live.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # check_protected.sh below walks the last 20 commits with git log/diff-tree, which a
+          # shallow clone (the default fetch-depth: 1) doesn't have.
+          fetch-depth: 0
+
+      # Same gate nightly.yml runs first, for the same reason: this workflow can also push a
+      # Claude commit live (to Cloudflare Pages, not to the repo), so it checks the same thing
+      # before doing anything else.
+      - name: Check protected files and CLAUDE.md section (last 20 commits)
+        run: ./scripts/check_protected.sh --max-count=20 HEAD
+
+      - name: Fetch Parquet and meta.json from the "data-latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p site/data
+          gh release download data-latest --pattern '*.parquet' --dir site/data --clobber
+          if gh release download data-latest --pattern 'meta.json' --dir site/data --clobber 2>/dev/null; then
+            echo "meta.json found on the release"
+          else
+            # nightly.yml's "Publish Parquet to release" step only uploads *.parquet, not
+            # meta.json, so this is the normal path today, not a rare fallback. app.js's loadMeta
+            # tolerates a meta.json with no company_count, so a date is all this needs to supply.
+            echo "meta.json not on the release — building one from the release's publish date"
+            published_at=$(gh release view data-latest --json publishedAt -q .publishedAt)
+            printf '{"generated_at": "%s"}\n' "$published_at" > site/data/meta.json
+          fi
+          ls -lh site/data
+
+      - name: Check site/data file sizes
+        run: |
+          # Cloudflare Pages' Direct Upload limit is 25 MiB per file.
+          limit=$((25 * 1024 * 1024))
+          for f in site/data/*; do
+            size=$(stat -c%s "$f")
+            if [ "$size" -ge "$limit" ]; then
+              echo "refusing to deploy: $f is $size bytes, at or over the 25 MiB Cloudflare Pages per-file limit"
+              exit 1
+            fi
+          done
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # `pages deploy` can create a missing project too, but only by prompting interactively
+          # (no flag to skip that), which fails with no TTY in CI — so create it first, here,
+          # only if it doesn't already exist.
+          if ! npx wrangler pages project list --json | jq -e '.[] | select(.name == "edgar-growth")' >/dev/null; then
+            npx wrangler pages project create edgar-growth --production-branch main
+          fi
+          npx wrangler pages deploy site --project-name=edgar-growth --branch=main

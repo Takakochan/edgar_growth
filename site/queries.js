@@ -41,6 +41,18 @@ export const QUERIES = {
     WHERE cik = {cik}
   `,
 
+  // Resolves a list of *representative* tickers (companies.ticker, not any of a company's other
+  // tickers — see the `tickers` comment above) back to companies — used to restore a comparison
+  // from the page's URL (?t=TSM,NVDA,...). {tickers} is a comma-joined list of single-quoted,
+  // escaped, uppercased ticker strings built by app.js, matched case-insensitively. A URL ticker
+  // that matches nothing here (not a representative ticker of any company we hold) is simply
+  // absent from the result — app.js reports it to the user as skipped, never an error.
+  byTickers: `
+    SELECT cik, name, ticker
+    FROM companies
+    WHERE ticker IS NOT NULL AND upper(ticker) IN ({tickers})
+  `,
+
   // Up to 4 peers of one company, closest-ranked first, with the peer's own name/ticker and the
   // SIC level/value the match was actually made at (peers::compute_peers already ranked and
   // capped these server-side; this just looks the row up).
