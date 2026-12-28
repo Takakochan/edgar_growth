@@ -174,13 +174,13 @@ jobs:
             git push
           fi
 
-      - name: Publish Parquet to release "data-latest"
+      - name: Publish Parquet and meta.json to release "data-latest"
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view data-latest >/dev/null 2>&1 || \
             gh release create data-latest --title "Latest EDGAR data" --notes "Rebuilt nightly from SEC companyfacts.zip"
-          gh release upload data-latest out/*.parquet --clobber
+          gh release upload data-latest out/*.parquet out/meta.json --clobber
 
       - name: Prepare site/data
         run: |

@@ -462,6 +462,13 @@ nightly の "site queries" が Python の `duckdb` が無くて落ちた件も�
   （"Data updated ..."、会社数は省略）を出すように直した（この新しい合成 meta.json のため）。
   README に「Redeploying just the site」節を追加。
 
+nightly.yml の Release アップロードに meta.json を足した（ユーザー指示、2026-12-28）：
+- 「Publish Parquet to release」ステップ（「Publish Parquet and meta.json to release」に改名）が
+  `out/*.parquet` に加えて `out/meta.json` も `data-latest` リリースへ上げるようにした。
+- `deploy-site.yml` の「meta.json が無ければ公開日時から作る」処理はそのまま残した
+  （コメントを、今後起きるのはこの変更より前に作られた古いリリースに対してだけ、という説明に
+  直した）——今の nightly.yml 実行後は通らない分岐になるが、捨てずに後方互換として残す。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。

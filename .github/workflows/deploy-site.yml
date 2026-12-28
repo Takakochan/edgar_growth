@@ -38,9 +38,9 @@ jobs:
           if gh release download data-latest --pattern 'meta.json' --dir site/data --clobber 2>/dev/null; then
             echo "meta.json found on the release"
           else
-            # nightly.yml's "Publish Parquet to release" step only uploads *.parquet, not
-            # meta.json, so this is the normal path today, not a rare fallback. app.js's loadMeta
-            # tolerates a meta.json with no company_count, so a date is all this needs to supply.
+            # nightly.yml now uploads meta.json alongside the Parquet files, so this only fires
+            # for a release published before that change. app.js's loadMeta tolerates a meta.json
+            # with no company_count, so a date is all this needs to supply.
             echo "meta.json not on the release — building one from the release's publish date"
             published_at=$(gh release view data-latest --json publishedAt -q .publishedAt)
             printf '{"generated_at": "%s"}\n' "$published_at" > site/data/meta.json
