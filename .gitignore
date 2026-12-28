@@ -10,3 +10,7 @@ target/
 # Generated data, not source: copied in locally (README) or by nightly.yml before deploy.
 site/data/*.parquet
 site/data/meta.json
+# wrangler's own cache, created by running any wrangler command from the repo root (e.g.
+# scripts/test_r2_serving.py's wrangler pages dev) — not the --persist-to R2/Pages state, which
+# already lives under a throwaway temp directory and never touches the repo.
+.wrangler/

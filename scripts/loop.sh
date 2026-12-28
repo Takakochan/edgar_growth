@@ -93,6 +93,15 @@ env -u NEBIUS_API_KEY ./target/release/edgar_growth ingest \
 echo "== site queries"
 python3 -I scripts/test_site_queries.py data/loop_export
 
+# ---- TASKS.md T0：R2 配信のテスト（まだ functions/wrangler.toml が無いので、今は FAIL するのが
+# 正しい。Cloudflare には接続しない——wrangler pages dev / r2 object put はどちらも --local。
+# これが FAIL でも下の verify は必ず回す（set +e/-e で囲い、終了コードは最後に合算する）。
+echo "== r2 serving (TASKS.md T0 — not implemented yet, expected to fail)"
+set +e
+python3 -I scripts/test_r2_serving.py data/loop_export
+r2_code=$?
+set -e
+
 # ---- 判定
 echo "== verify"
 set +e
@@ -100,5 +109,6 @@ set +e
   --expected tests/expected.csv --allowlist tests/allowlist.csv
 code=$?
 set -e
-echo "loop exit code: $code   (log: $LOG)"
+[ "$r2_code" -eq 0 ] || code=1
+echo "loop exit code: $code   (log: $LOG, r2 serving exit: $r2_code)"
 exit $code
