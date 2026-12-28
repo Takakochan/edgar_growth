@@ -53,3 +53,9 @@
 （ここに、人が決めることを書いて止まる）
 
 ## メモ
+
+- [ ] T6：upload_r2.sh が本物の R2 に書くようにする（人のレビューで見つかった不具合）
+  - wrangler 4 の r2 object put / delete は、何も付けないと手元の擬似 R2 に書く。すべての put と delete に --remote を付ける。
+  - npx で呼ぶときは wrangler@4.177.0 に固定する（test_r2_serving.py と同じ版）。
+  - test_upload_r2.sh に足す：偽の wrangler が受け取った引数を記録し、put と delete のすべてに --remote が付いていることを確かめる。1つでも欠けたら FAIL。
+  - --remote を一時的に消すとこのテストが FAIL することを確かめて、報告する（消したままコミットしない）。
