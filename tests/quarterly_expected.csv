@@ -1,0 +1,24 @@
+# 人が決算発表から書いた四半期の期待値。Claude は変えない。
+# tol は value と同じ単位の許す幅。value が NULL の行は「値が無いこと」を確かめる。
+ticker,period_end,metric,value,tol,source
+AAPL,2025-09-27,revenue,102500000000,50000000,Apple PR 2025-10-30 (Q4 FY25; derived from 10-K minus Q1-Q3)
+AAPL,2025-09-27,eps,NULL,,Q4 EPS is left empty (human decision)
+AAPL,2025-12-27,revenue,143800000000,50000000,Apple PR 2026-01-29 (Q1 FY26)
+AAPL,2025-12-27,eps,2.84,0.005,Apple PR 2026-01-29 (Q1 FY26)
+MSFT,2025-06-30,revenue,76441000000,500000,Microsoft FY25 Q4 release (derived)
+MSFT,2025-06-30,net_income,27200000000,50000000,Microsoft FY25 Q4 release (derived)
+MSFT,2025-06-30,eps,NULL,,Q4 EPS is left empty (human decision)
+MSFT,2025-09-30,revenue,77673000000,500000,Microsoft FY26 Q1 release
+MSFT,2025-09-30,net_income,27747000000,500000,Microsoft FY26 Q1 release
+MSFT,2025-09-30,eps,3.72,0.005,Microsoft FY26 Q1 release
+WMT,2025-10-31,revenue,179496000000,500000,Walmart Q3 FY26 release
+WMT,2025-10-31,net_income,6143000000,500000,Walmart Q3 FY26 release (attributable to Walmart; consolidated is 6088)
+WMT,2025-10-31,eps,0.77,0.005,Walmart Q3 FY26 release
+WMT,2025-10-31,total_assets,288655000000,500000,Walmart Q3 FY26 balance sheet
+WMT,2026-01-31,revenue,190656000000,500000,Walmart Q4 FY26 release (derived)
+WMT,2026-01-31,net_income,4237000000,500000,Walmart Q4 FY26 release (attributable; consolidated is 4392; derived)
+WMT,2026-01-31,eps,NULL,,Q4 EPS is left empty (human decision)
+JPM,2025-09-30,net_income,14390000000,5000000,JPMorgan 3Q25 release
+JPM,2025-09-30,eps,5.07,0.005,JPMorgan 3Q25 release
+JPM,2025-12-31,net_income,13000000000,50000000,JPMorgan 4Q25 release (derived)
+JPM,2025-12-31,eps,NULL,,Q4 EPS is left empty (human decision)

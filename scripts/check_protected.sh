@@ -27,6 +27,8 @@ PROTECTED_FILES=(
   tests/expected.csv
   scripts/check_protected.sh
   scripts/test_r2_serving.py
+  tests/quarterly_expected.csv
+  scripts/test_quarterly.py
   scripts/approved_commits.txt
   tests/allowlist.csv
   tests/llm_expected.csv
