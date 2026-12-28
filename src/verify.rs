@@ -216,6 +216,19 @@ pub fn run(conn: &Connection, expected_path: &Path, allow_path: &Path) -> Result
                 OR (p.level = 'sic2' AND substr(c1.sic, 1, 2) <> substr(c2.sic, 1, 2))",
         ),
         (
+            // A peer must have a primary_ticker — db::build_peers already restricts its candidate
+            // pool to this (CLAUDE.md: Dell International L.L.C. and the old pre-reorg "Google
+            // Inc." CIK used to slip in as peers before that fix, since only `targets`, not the
+            // candidate pool, required it), but this check catches a regression in that filter
+            // directly from the data, independent of trusting the ingest code that built it.
+            "peer_ticker", true,
+            "SELECT s.ticker, 'peers', '', printf('peer %s has no primary_ticker (not a real listed company)',
+                    CAST(p.peer_cik AS VARCHAR))
+             FROM peers p JOIN scope s ON s.cik = p.cik
+             JOIN companies c2 ON c2.cik = p.peer_cik
+             WHERE c2.primary_ticker IS NULL",
+        ),
+        (
             // Pinned (ticker, cik) pairs for 5 well-known companies — checked only when we
             // actually hold that cik (a smaller fixture is fine). For each one held, the ticker
             // must still be in `tickers` pointing at that same cik, AND the company must have a
@@ -284,15 +297,17 @@ mod tests {
     /// actual SIC doesn't fall within the range `peers.level` claims — mistakes a bug in
     /// `peers::compute_peers` (or a hand-edited `peers` table) could otherwise make silently.
     /// One real `expected` row (that passes) keeps the baseline FAIL count at 0, so every FAIL
-    /// this test sees comes from the two bad peer rows.
+    /// this test sees comes from the two bad peer rows. Company 3 gets its own primary_ticker so
+    /// this test isolates `peer_sic` from `peer_ticker` (covered separately below).
     #[test]
     fn peer_checks_catch_self_peer_and_sic_mismatch() {
         let db_path = std::env::temp_dir().join(format!("edgar_verify_peers_test_{}.duckdb", std::process::id()));
         let conn = db::create(&db_path).unwrap();
         conn.execute_batch(
             "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', 'AAA');
-             INSERT INTO companies VALUES (3, 'C', NULL, NULL, NULL, '9999', 'x', 'Nasdaq', NULL);
-             INSERT INTO tickers VALUES ('AAA', 1, 'A');",
+             INSERT INTO companies VALUES (3, 'C', NULL, NULL, NULL, '9999', 'x', 'Nasdaq', 'CCC');
+             INSERT INTO tickers VALUES ('AAA', 1, 'A');
+             INSERT INTO tickers VALUES ('CCC', 3, 'C');",
         )
         .unwrap();
         {
@@ -318,6 +333,54 @@ mod tests {
 
         let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
         assert_eq!(fails, 2, "expected exactly the self-peer and sic-mismatch FAILs, nothing else");
+
+        drop(conn);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("duckdb.wal"));
+    }
+
+    /// `peer_ticker` must FAIL when a peer has no `primary_ticker` — the state a subsidiary
+    /// filed separately from its parent (Dell International L.L.C.) or an inactive pre-reorg CIK
+    /// with no current ticker (the old "Google Inc.") would be in. A peer that does have one must
+    /// stay silent.
+    #[test]
+    fn peer_ticker_catches_a_peer_with_no_primary_ticker() {
+        let db_path = std::env::temp_dir().join(format!("edgar_verify_peer_ticker_test_{}.duckdb", std::process::id()));
+        let conn = db::create(&db_path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', 'AAA');
+             INSERT INTO companies VALUES (2, 'Subsidiary', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', NULL);
+             INSERT INTO tickers VALUES ('AAA', 1, 'A');",
+        )
+        .unwrap();
+        {
+            let mut app = conn.appender("facts_stage").unwrap();
+            app.append_row(duckdb::params![
+                1i64, "revenue", "2020-01-01", 1.0, "USD", "us-gaap", "Revenues", "2020-02-01", "a1", "priority"
+            ])
+            .unwrap();
+            app.flush().unwrap();
+        }
+        db::finalize(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE peers (cik BIGINT, peer_cik BIGINT, rank INTEGER, level VARCHAR, sic_used VARCHAR);
+             INSERT INTO peers VALUES (1, 2, 1, 'sic4', '3571');",
+        )
+        .unwrap();
+
+        let exp_path =
+            TempFile(std::env::temp_dir().join(format!("edgar_verify_peer_ticker_exp_{}.csv", std::process::id())));
+        std::fs::write(&exp_path.0, "ticker,metric,period_end,value,rel_tol\nAAA,revenue,2020-01-01,1,0.01\n").unwrap();
+        let allow_path =
+            TempFile(std::env::temp_dir().join(format!("edgar_verify_peer_ticker_allow_{}.csv", std::process::id())));
+        std::fs::write(&allow_path.0, "ticker,check,metric,period_end,reason\n").unwrap();
+
+        let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
+        assert_eq!(fails, 1, "peer cik 2 has no primary_ticker");
+
+        conn.execute_batch("UPDATE companies SET primary_ticker = 'BBB' WHERE cik = 2;").unwrap();
+        let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
+        assert_eq!(fails, 0, "once the peer has a primary_ticker, the check is quiet");
 
         drop(conn);
         let _ = std::fs::remove_file(&db_path);
