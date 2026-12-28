@@ -26,7 +26,7 @@
   - loop.sh から回す。Cloudflare には接続しない（ローカルの模擬だけ）。
   - 完了条件：テストを書き、まだ実装がないので失敗することを確かめる。**テストはコミットしない**。差分と失敗の出力を報告して止まる。
 
-- [ ] T1：Pages Function を作る（functions/data/[[path]].js）
+- [x] T1：Pages Function を作る（functions/data/[[path]].js）
   - DATA の latest/<ファイル名> を返す。許可するのは *.parquet と meta.json だけ。
   - Range（a-b、a-、-n）、HEAD、ETag、Accept-Ranges に対応する。Cache-Control は短め（5分）。
   - 完了条件：T0 のテストがすべて通る。

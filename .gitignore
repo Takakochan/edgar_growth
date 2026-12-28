@@ -1,6 +1,6 @@
 *.bak
 *.bak2
-data/
+/data/
 *.duckdb
 *.log
 out/
