@@ -1,0 +1,12 @@
+name = "edgar-growth"
+pages_build_output_dir = "site"
+compatibility_date = "2026-12-28"
+
+# TASKS.md "決まっていること（人が決めた）": bucket edgar-growth-data, binding DATA.
+# functions/data/[[path]].js reads this via env.DATA. scripts/test_r2_serving.py's own
+# wrangler pages dev still also passes --r2=DATA=edgar-growth-data on the command line (T0,
+# written before this file existed) — confirmed the two don't conflict; the CLI flag just
+# restates the same binding this file now declares.
+[[r2_buckets]]
+binding = "DATA"
+bucket_name = "edgar-growth-data"

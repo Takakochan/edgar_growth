@@ -31,7 +31,7 @@
   - Range（a-b、a-、-n）、HEAD、ETag、Accept-Ranges に対応する。Cache-Control は短め（5分）。
   - 完了条件：T0 のテストがすべて通る。
 
-- [ ] T2：wrangler.toml に R2 のバインディング（DATA → edgar-growth-data）を書く。
+- [x] T2：wrangler.toml に R2 のバインディング（DATA → edgar-growth-data）を書く。
   - 完了条件：loop.sh の中の wrangler pages dev が、この設定で動く。
 
 - [ ] T3：scripts/upload_r2.sh を作る
