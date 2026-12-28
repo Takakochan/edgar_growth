@@ -196,4 +196,20 @@ yoy_missing のうち 21,560 行は、前年同期の値が 0 だった（0 で�
     リストだけで一致する。この行を tests/expected.csv に足せば、loop.sh はそのまま通るはず
     （念のため、新しい bank fallback はこの会社では発火しない——JPM は普通の revenue タグを
     持っているため）。
-- [ ] R4 ⏸人の確認待ち：R3 で売上が新しく出るようになった会社の数を、方法ごとに数える仕組みを用意し、「人が全社の取り込みを回し直してください」と言って止まる。人が回したあと、方法ごとの会社数と、それぞれ5社ずつの例（会社名と金額）を報告する。
+- [x] R4 ⏸人の確認待ち：R3 で売上が新しく出るようになった会社の数を、方法ごとに数える仕組みを用意し、「人が全社の取り込みを回し直してください」と言って止まる。人が回したあと、方法ごとの会社数と、それぞれ5社ずつの例（会社名と金額）を報告する。
+  - 仕組みは main.rs（`bank_revenue_examples` / `print_bank_revenue_methods`）と nightly.yml の
+    Summary 抽出パターンで用意し、人がレビューして commit 済み（9f2faeb, 79a0e54）。
+  - 人が全社の取り込みを回した結果（2026-12-28）：verify 22 expected values passed, 0 FAIL, 15 WARN。
+    xbrl: 0 from SEC, 341 from cache, 21 skipped (known missing), 0 failed。
+    bank fallback の内訳：
+    - `bank_net_revenue_sum`（InterestIncomeExpenseNet + NoninterestIncome）：683社。
+      例：CAMCO FINANCIAL CORP 31,890,000 USD、COMMERCE BANCSHARES, INC. 1,764,139,000 USD、
+      ONEMAIN HOLDINGS, INC. 3,332,000,000 USD、1st Source Corp 433,778,000 USD、
+      First Financial Bankshares, Inc. 631,603,000 USD。
+    - `bdc_gross_investment_income`（GrossInvestmentIncomeOperating）：163社。
+      例：CERES CLASSIC L.P. 4,723,124 USD、GLADSTONE CAPITAL CORP 99,578,000 USD、
+      SUPERFUND GREEN, L.P. 32,542 USD、MIDCAP FINANCIAL INVESTMENT CORPORATION
+      320,875,000 USD、Prospect Capital Corporation 639,454,000 USD。
+  - `bdc_gross_investment_income` の例に CERES CLASSIC L.P.・SUPERFUND GREEN, L.P. のような
+    先物運用ファンドが混ざっていた件は、CLAUDE.md の「いま分かっている問題」に記録した（R4 の
+    完了条件＝数える仕組みと報告自体は満たしているが、この発見は別の問題として扱う）。
