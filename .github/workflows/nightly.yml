@@ -129,6 +129,28 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Runs the same checks loop.sh already ran against tests/expected.csv's small fixture, now
+      # against the real, full production database — catching a problem (a bad tag, a broken
+      # peer, a vanished ticker) that only shows up against real data, before anything gets
+      # published. A FAIL here (unlike a WARN, which is informational — see the next step) stops
+      # the job: nothing after this point (Commit tag_map.csv, Release, Cloudflare Pages) runs.
+      - name: Verify production data
+        run: |
+          ./target/release/edgar_growth verify --db data/edgar.duckdb \
+            --expected tests/expected.csv --allowlist tests/allowlist.csv \
+            2>&1 | tee data/verify.log
+
+      - name: Write verify summary
+        if: always()
+        run: |
+          {
+            echo "## Verify summary"
+            echo
+            echo '```'
+            grep -E '^(FAIL|WARN|ALLOW|verify:)' data/verify.log || echo "(data/verify.log not found or empty)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Smoke test
         run: ./target/release/edgar_growth report AAPL --db data/edgar.duckdb --years 3
 

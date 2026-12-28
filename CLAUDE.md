@@ -401,6 +401,20 @@ revenue では LLM を使わない方針（上記「人が確認したこと」�
   grep で見落としやすい）から `ARS (13 companies)` に変更（`src/main.rs` の
   `print_unknown_currencies`）。
 
+`.github/workflows/nightly.yml` に、本番 ingest のあと・Release と Cloudflare Pages へ上げる前に
+`verify` を回す段を足した（ユーザー指示、2026-12-28）：
+- 新しい "Verify production data" ステップで `edgar_growth verify --db data/edgar.duckdb
+  --expected tests/expected.csv --allowlist tests/allowlist.csv` を実行し、`data/verify.log` に
+  tee する。job の `defaults.run.shell: bash`（`-eo pipefail`）により、FAIL があって `verify` が
+  非ゼロ終了すればこのステップ自体が失敗し、`if: always()` の付いていない後続のステップ
+  （Commit tag_map.csv、Release、Cloudflare Pages デプロイ）はすべて実行されずに止まる。
+  loop.sh が tests/expected.csv の5社フィクスチャに対してすでに回しているのと同じチェックを、
+  今度は実際の全件データに対して回す形。
+- 次の "Write verify summary" ステップ（`if: always()`、FAIL で前段が失敗しても必ず実行）が、
+  `data/verify.log` から `FAIL`/`WARN`/`ALLOW`/最後の `verify: N passed, M FAIL, K WARN, ...`
+  行を抜き出して `$GITHUB_STEP_SUMMARY` に書く（"Write ingest summary" と同じ、grep で抜き出す
+  やり方）。WARN の件数は、この最後の `verify:` 行の中に含まれる形で Summary に出る。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。
