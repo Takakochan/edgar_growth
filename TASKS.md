@@ -170,5 +170,30 @@ yoy_missing のうち 21,560 行は、前年同期の値が 0 だった（0 で�
     （nightly.yml のコメントに failed.csv も同じキャッシュに乗る旨を追記しただけ）exit 0 を確認。
     data/xbrl_cache は nightly.yml で path 単位（ディレクトリごと）でキャッシュしているため、
     failed.csv もワークフローの変更なしに同じキャッシュに自動的に乗る。README に節を追加。
-- [ ] R3：銀行の売上を出す。まず RevenuesNetOfInterestExpense（報告ベースの純収益）のタグを使い、無ければ「純利息収益 + 非利息収益」（InterestIncomeExpenseNet + NoninterestIncome）で出す。BDC（投資会社）は GrossInvestmentIncomeOperating を使う。どの方法で出したかを記録する（あとで数えられるように）。loop.sh で JPM の正解3行が通ること。
+- [x] R3：銀行の売上を出す。まず RevenuesNetOfInterestExpense（報告ベースの純収益）のタグを使い、無ければ「純利息収益 + 非利息収益」（InterestIncomeExpenseNet + NoninterestIncome）で出す。BDC（投資会社）は GrossInvestmentIncomeOperating を使う。どの方法で出したかを記録する（あとで数えられるように）。loop.sh で JPM の正解3行が通ること。
+  - RevenuesNetOfInterestExpense は revenue の既存の優先順リストにすでに2番目（Revenues の直後）
+    に入っている（Banco Santander-Chile 対策、2026-12-27 済み）ので、新しいコードは不要。
+    `src/facts.rs` に `bank_revenue_fallback()` を追加：優先順リストが（tag_map/manual も含めて）
+    その会社の revenue を1件も解決できなかったとき（`pts.is_empty() && effective_row.is_none()`。
+    「普通の売上のタグがある会社には影響させない」をこの時点のゲートで満たす）だけ main.rs から
+    呼ばれる。中では、まず GrossInvestmentIncomeOperating タグがあればそれをそのまま使い
+    （BDC、他に優先）、無ければ InterestIncomeExpenseNet と NoninterestIncome を会計年度ごとに
+    突き合わせ、両方そろっている年だけ合算する（片方しか無い年は出さない）。どちらの方法で
+    出したかは `facts_annual.source` に `bank_net_revenue_sum` / `bdc_gross_investment_income`
+    として残る（タグ名ではなく合算なので tag_map には書かない）ほか、ingest の最後に
+    `revenue (bank fallback): <method>: N companies` として会社数も出す（main.rs の
+    `bank_revenue_methods` / `print_bank_revenue_methods`）。
+  - ユニットテスト4本（src/facts.rs）：2年とも合算できる・片方しか無い年は出さない・
+    GrossInvestmentIncomeOperating がある場合はそちらを優先・普通の revenue タグしか無い会社は
+    フォールバック自体が何も返さない。cargo test 142 passed、loop.sh exit 0（既存の
+    19 passed/0 FAIL/15 WARN のまま変化なし）、check_protected.sh exit 0 を確認。
+  - JPM の「正解3行」のうち、tests/quarterly_expected.csv の2行（2025Q3・Q4 revenue）はすでに
+    通っている（loop.sh の出力で確認、変更なし）。3行目（tests/expected.csv の JPM 2025 revenue
+    182,447,000,000）はまだ tests/expected.csv に追加されていない——これは人だけが書ける保護
+    ファイルなので、私からは追加していない。参考までに、tests/fixtures/CIK0000019617.json を
+    直接読むと、JPM の FY2025 の `us-gaap:Revenues` と `us-gaap:RevenuesNetOfInterestExpense`
+    はどちらも既に 182,447,000,000（百万ドルで182,447）で、R3 のコード変更なしに既存の優先順
+    リストだけで一致する。この行を tests/expected.csv に足せば、loop.sh はそのまま通るはず
+    （念のため、新しい bank fallback はこの会社では発火しない——JPM は普通の revenue タグを
+    持っているため）。
 - [ ] R4 ⏸人の確認待ち：R3 で売上が新しく出るようになった会社の数を、方法ごとに数える仕組みを用意し、「人が全社の取り込みを回し直してください」と言って止まる。人が回したあと、方法ごとの会社数と、それぞれ5社ずつの例（会社名と金額）を報告する。

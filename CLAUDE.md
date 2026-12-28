@@ -585,6 +585,15 @@ R2（公開されていない XBRL を毎回取りに行かない）も対応済
 成功すれば記録が消えること、を確認（src/xbrl.rs のテスト16本、うち8本が新規）。
 nightly.yml の `data/xbrl_cache` の cache ステップは行ごとではなくディレクトリ単位で保存するため、
 `failed.csv` もコードの変更なしにそのまま同じキャッシュに乗る（コメントで明記した）。
+R3（銀行の売上）も対応済み：`RevenuesNetOfInterestExpense` は revenue の優先順リストにすでに
+入っているため、新しいコードは「優先順リストが（tag_map/manual も含めて）1件も解決できなかった
+会社」にだけ発火する `facts::bank_revenue_fallback()`。GrossInvestmentIncomeOperating（BDC）を
+最優先、無ければ InterestIncomeExpenseNet + NoninterestIncome を会計年度ごとに両方そろっている
+ときだけ合算する。どちらの方法で出したかは facts_annual.source（`bank_net_revenue_sum` /
+`bdc_gross_investment_income`）に残り、ingest の最後にも会社数を出す。JPM はこのフィクスチャでは
+普通の revenue タグ（Revenues / RevenuesNetOfInterestExpense）をすでに持っているため、この
+フォールバック自体は発火しない（regression確認のみ、loop.sh は変化なし）。tests/expected.csv の
+JPM 2025 revenue 182,447,000,000 の行はまだ無い（保護ファイルのため私からは追加していない）。
 
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。

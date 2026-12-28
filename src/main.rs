@@ -240,6 +240,9 @@ fn ingest(a: IngestArgs) -> Result<()> {
     // candidates (that's `skipped`/`jobs` territory, unrelated to this policy).
     let mut asked_llm: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut llm_disabled_none: BTreeMap<&'static str, usize> = BTreeMap::new();
+    // TASKS.md R3: companies whose revenue came from the bank-revenue fallback, by method —
+    // for later counting (R4), alongside the per-point `source` column in facts_annual.
+    let mut bank_revenue_methods: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut fetcher: Option<xbrl::Fetcher> = None;
     let (mut xbrl_cached, mut xbrl_fetched, mut xbrl_failed, mut xbrl_known_missing) = (0usize, 0usize, 0usize, 0usize);
     let mut xbrl_failed_cache = xbrl::FailedCache::load(&a.xbrl_cache)?;
@@ -343,6 +346,25 @@ fn ingest(a: IngestArgs) -> Result<()> {
                     None => (facts::extract_priority(&f, m), "priority".to_string()),
                 };
                 if pts.is_empty() && effective_row.is_none() {
+                    // TASKS.md R3: tried only for a company whose ordinary revenue tags resolved
+                    // to nothing at all (`pts.is_empty()` here) — never one with an ordinary tag
+                    // for even some years (CLAUDE.md human policy: "普通の売上のタグがある会社に
+                    // は影響させない"), which this `if` is already past by the time it runs.
+                    if m.key == "revenue" {
+                        let fallback = facts::bank_revenue_fallback(&f);
+                        if !fallback.is_empty() {
+                            let mut by_method: BTreeMap<&str, Vec<Point>> = BTreeMap::new();
+                            for (p, method) in fallback {
+                                by_method.entry(method).or_default().push(p);
+                            }
+                            for (method, method_pts) in by_method {
+                                points += method_pts.len();
+                                *bank_revenue_methods.entry(method).or_insert(0) += 1;
+                                append_points(&mut facts_app, cik, m.key, method, &method_pts)?;
+                            }
+                            continue;
+                        }
+                    }
                     if !m.uses_llm {
                         *llm_disabled_none.entry(m.key).or_insert(0) += 1;
                         continue;
@@ -401,6 +423,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
         }
         eprintln!("xbrl: {xbrl_fetched} from SEC, {xbrl_cached} from cache, {xbrl_known_missing} skipped (known missing), {xbrl_failed} failed");
         print_llm_stats(&asked_llm, &llm_disabled_none);
+        print_bank_revenue_methods(&bank_revenue_methods);
         return Ok(());
     }
 
@@ -481,6 +504,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
     }
     eprintln!("xbrl: {xbrl_fetched} from SEC, {xbrl_cached} from cache, {xbrl_known_missing} skipped (known missing), {xbrl_failed} failed");
     print_llm_stats(&asked_llm, &llm_disabled_none);
+    print_bank_revenue_methods(&bank_revenue_methods);
     Ok(())
 }
 
@@ -516,6 +540,19 @@ fn print_unknown_currencies(unknown: &BTreeMap<String, usize>) {
 fn print_llm_stats(asked_llm: &BTreeMap<&'static str, usize>, llm_disabled_none: &BTreeMap<&'static str, usize>) {
     for line in llm_stats_lines(asked_llm, llm_disabled_none) {
         eprintln!("{line}");
+    }
+}
+
+/// TASKS.md R3/R4: how many companies got `revenue` from `facts::bank_revenue_fallback`, by
+/// method — a durable, queryable record of the same breakdown also lives in `facts_annual.source`
+/// for each point, but this gives a quick per-run count without a database query.
+fn print_bank_revenue_methods(bank_revenue_methods: &BTreeMap<&'static str, usize>) {
+    if bank_revenue_methods.is_empty() {
+        return;
+    }
+    eprintln!("revenue (bank fallback):");
+    for (method, count) in bank_revenue_methods {
+        eprintln!("  {method}: {count} compan{}", if *count == 1 { "y" } else { "ies" });
     }
 }
 

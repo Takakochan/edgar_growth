@@ -330,6 +330,51 @@ pub fn extract_tag(facts: &CompanyFacts, metric: &Metric, taxonomy: &str, tag: &
         .unwrap_or_default()
 }
 
+/// TASKS.md R3 (bank revenue, 人が決めた方針), called by `ingest` only for a company whose
+/// *ordinary* `revenue` tags (`Metric::tags`, which already tries `RevenuesNetOfInterestExpense`
+/// right after `Revenues`) resolve to nothing at all — never for one that already has an
+/// ordinary revenue tag, even for just some years ("普通の売上のタグがある会社には影響させない").
+/// A bank reporting no standalone revenue tag still reports net interest income and noninterest
+/// income separately; their sum, for a fiscal year both are present in the same unit, is the
+/// reported-basis "total net revenue" for that year (not the managed-basis figure some banks
+/// also disclose). A BDC (investment company) instead reports `GrossInvestmentIncomeOperating`
+/// directly, in place of the interest/noninterest split. Returns one point per fiscal year
+/// either method resolves, each tagged with which method produced it (`"bank_net_revenue_sum"`
+/// or `"bdc_gross_investment_income"`) for later counting (TASKS.md R4).
+pub fn bank_revenue_fallback(facts: &CompanyFacts) -> Vec<(Point, &'static str)> {
+    if let Some((unit, series)) =
+        concept(facts, "us-gaap", "GrossInvestmentIncomeOperating").and_then(|c| annual_series(c, Kind::Duration, false))
+    {
+        return to_points(&unit, "us-gaap", "GrossInvestmentIncomeOperating", series)
+            .into_iter()
+            .map(|p| (p, "bdc_gross_investment_income"))
+            .collect();
+    }
+    let interest = concept(facts, "us-gaap", "InterestIncomeExpenseNet").and_then(|c| annual_series(c, Kind::Duration, false));
+    let noninterest = concept(facts, "us-gaap", "NoninterestIncome").and_then(|c| annual_series(c, Kind::Duration, false));
+    let mut out = Vec::new();
+    if let (Some((iunit, iseries)), Some((nunit, nseries))) = (interest, noninterest) {
+        if iunit == nunit {
+            for (&end, iobs) in &iseries {
+                let Some(nobs) = nseries.get(&end) else { continue };
+                out.push((
+                    Point {
+                        end,
+                        value: iobs.value + nobs.value,
+                        unit: iunit.clone(),
+                        taxonomy: "derived".to_string(),
+                        tag: "InterestIncomeExpenseNet+NoninterestIncome".to_string(),
+                        filed: std::cmp::max(iobs.filed.clone(), nobs.filed.clone()),
+                        accn: iobs.accn.clone(),
+                    },
+                    "bank_net_revenue_sum",
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Tags of this company that could plausibly be the metric: right period type, has annual
 /// values, and the tag name or label contains one of the metric's keywords.
 /// Sorted by size of the latest value (the headline figure is usually the largest).
@@ -479,6 +524,118 @@ mod tests {
         let m = by_key("revenue").unwrap();
         let pts = extract_priority(&f, m);
         assert_eq!(pts.last().unwrap().tag, "RevenuesNetOfInterestExpense");
+    }
+
+    fn us_gaap_concept(tag: &str, unit: &str, facts: Vec<Fact>) -> (String, Concept) {
+        (tag.to_string(), Concept { label: None, units: HashMap::from([(unit.to_string(), facts)]) })
+    }
+
+    fn cf_with(us_gaap: HashMap<String, Concept>) -> CompanyFacts {
+        CompanyFacts { cik: None, entity_name: String::new(), facts: HashMap::from([("us-gaap".to_string(), us_gaap)]) }
+    }
+
+    /// A bank with no standalone revenue tag at all — `InterestIncomeExpenseNet` and
+    /// `NoninterestIncome` are both present for two fiscal years, so `bank_revenue_fallback`
+    /// sums them per year (TASKS.md R3).
+    #[test]
+    fn bank_revenue_fallback_sums_interest_and_noninterest_income() {
+        let mut us_gaap = HashMap::new();
+        us_gaap.extend([us_gaap_concept(
+            "InterestIncomeExpenseNet",
+            "USD",
+            vec![
+                fact("2024-01-01", "2024-12-31", 90.0, "10-K", "2025-02-01", "a1"),
+                fact("2025-01-01", "2025-12-31", 95.0, "10-K", "2026-02-01", "a2"),
+            ],
+        )]);
+        us_gaap.extend([us_gaap_concept(
+            "NoninterestIncome",
+            "USD",
+            vec![
+                fact("2024-01-01", "2024-12-31", 85.0, "10-K", "2025-02-01", "b1"),
+                fact("2025-01-01", "2025-12-31", 87.0, "10-K", "2026-02-01", "b2"),
+            ],
+        )]);
+        let cf = cf_with(us_gaap);
+        let mut got = bank_revenue_fallback(&cf);
+        got.sort_by_key(|(p, _)| p.end);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0.end.to_string(), "2024-12-31");
+        assert_eq!(got[0].0.value, 175.0);
+        assert_eq!(got[0].1, "bank_net_revenue_sum");
+        assert_eq!(got[1].0.value, 182.0);
+    }
+
+    /// Only the fiscal years where both tags are present can be summed — a year with just one
+    /// of the two (e.g. `NoninterestIncome` not yet reported, or a restated gap) is left out
+    /// rather than silently treated as the other half being zero.
+    #[test]
+    fn bank_revenue_fallback_skips_a_year_missing_one_half() {
+        let mut us_gaap = HashMap::new();
+        us_gaap.extend([us_gaap_concept(
+            "InterestIncomeExpenseNet",
+            "USD",
+            vec![
+                fact("2023-01-01", "2023-12-31", 80.0, "10-K", "2024-02-01", "a0"),
+                fact("2024-01-01", "2024-12-31", 90.0, "10-K", "2025-02-01", "a1"),
+            ],
+        )]);
+        us_gaap.extend([us_gaap_concept(
+            "NoninterestIncome",
+            "USD",
+            vec![fact("2024-01-01", "2024-12-31", 85.0, "10-K", "2025-02-01", "b1")],
+        )]);
+        let cf = cf_with(us_gaap);
+        let got = bank_revenue_fallback(&cf);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0.end.to_string(), "2024-12-31");
+    }
+
+    /// A BDC reports `GrossInvestmentIncomeOperating` instead of interest/noninterest income —
+    /// when present, it wins outright (TASKS.md R3 human policy), even if the other two tags
+    /// happen to be present too.
+    #[test]
+    fn bank_revenue_fallback_prefers_bdc_gross_investment_income() {
+        let mut us_gaap = HashMap::new();
+        us_gaap.extend([us_gaap_concept(
+            "GrossInvestmentIncomeOperating",
+            "USD",
+            vec![fact("2025-01-01", "2025-12-31", 42.0, "10-K", "2026-02-01", "c1")],
+        )]);
+        us_gaap.extend([us_gaap_concept(
+            "InterestIncomeExpenseNet",
+            "USD",
+            vec![fact("2025-01-01", "2025-12-31", 90.0, "10-K", "2026-02-01", "a1")],
+        )]);
+        us_gaap.extend([us_gaap_concept(
+            "NoninterestIncome",
+            "USD",
+            vec![fact("2025-01-01", "2025-12-31", 87.0, "10-K", "2026-02-01", "b1")],
+        )]);
+        let cf = cf_with(us_gaap);
+        let got = bank_revenue_fallback(&cf);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0.value, 42.0);
+        assert_eq!(got[0].0.tag, "GrossInvestmentIncomeOperating");
+        assert_eq!(got[0].1, "bdc_gross_investment_income");
+    }
+
+    /// A company with an ordinary revenue tag (`Revenues`) never needs the fallback — `ingest`
+    /// only calls `bank_revenue_fallback` when the ordinary priority list already resolved to
+    /// nothing at all, but the fallback function itself doesn't know that, so this instead
+    /// confirms the ordinary tag's presence has no bearing on what the fallback computes: it's
+    /// `ingest`'s `pts.is_empty()` gate, not this function, that keeps revenue-tagged companies
+    /// from ever reaching it (see the `revenue` case in the per-metric loop in `main.rs`).
+    #[test]
+    fn bank_revenue_fallback_has_nothing_to_resolve_without_the_right_tags() {
+        let mut us_gaap = HashMap::new();
+        us_gaap.extend([us_gaap_concept(
+            "Revenues",
+            "USD",
+            vec![fact("2025-01-01", "2025-12-31", 713.0, "10-K", "2026-03-20", "r1")],
+        )]);
+        let cf = cf_with(us_gaap);
+        assert!(bank_revenue_fallback(&cf).is_empty());
     }
 
     /// `dei` tags are never offered as candidates, and a still-unlisted revenue-keyword tag
