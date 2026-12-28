@@ -7,13 +7,21 @@ set -euo pipefail
 #
 # Usage: scripts/upload_r2.sh <bucket> <out-dir> <db-path>
 #
-# Never touches real Cloudflare on its own: called from nightly.yml with
-# CLOUDFLARE_API_TOKEN/CLOUDFLARE_ACCOUNT_ID in the environment (read by wrangler itself, not by
-# this script). Calls `wrangler` directly if it's on PATH (this is also how
-# scripts/test_upload_r2.sh substitutes a fake one, by putting it first in PATH), otherwise
-# falls back to `npx wrangler` — matches scripts/deploy_pages.sh's own convention. Any wrangler
-# failure (upload or delete) stops the script immediately via set -e; a partially-done cleanup
-# is harmless since delete is idempotent (see clean_history below).
+# Called from nightly.yml with CLOUDFLARE_API_TOKEN/CLOUDFLARE_ACCOUNT_ID in the environment
+# (read by wrangler itself, not by this script). Calls `wrangler` directly if it's on PATH (this
+# is also how scripts/test_upload_r2.sh substitutes a fake one, by putting it first in PATH),
+# otherwise falls back to `npx wrangler@$WRANGLER_PKG_VERSION` — pinned, like
+# scripts/test_r2_serving.py's own WRANGLER_PKG, so a new wrangler release can't silently change
+# what this does. Any wrangler failure (upload or delete) stops the script immediately via
+# set -e; a partially-done cleanup is harmless since delete is idempotent (see clean_history
+# below).
+#
+# Every put/delete passes --remote: wrangler 4's `r2 object put`/`delete` default to the LOCAL
+# (Miniflare-backed) storage used for `wrangler dev`/`pages dev` emulation when neither --local
+# nor --remote is given — confirmed by running one with no Cloudflare credentials at all and
+# seeing it print "Resource location: local" and succeed anyway. Without --remote this script
+# would silently write to a throwaway local store inside the CI runner on every run, never
+# touching the real bucket, while still reporting success.
 
 if [ "$#" -ne 3 ]; then
   echo "usage: $0 <bucket> <out-dir> <db-path>" >&2
@@ -36,11 +44,13 @@ SCAN_DAYS=60
 # dates get deleted; nightly.yml never sets this, so it's always the real date there.
 today="${UPLOAD_R2_TODAY:-$(date -u +%Y-%m-%d)}"
 
+WRANGLER_PKG_VERSION="4.177.0" # keep in sync with scripts/test_r2_serving.py's WRANGLER_PKG
+
 run_wrangler() {
   if command -v wrangler >/dev/null 2>&1; then
     wrangler "$@"
   else
-    npx --yes wrangler "$@"
+    npx --yes "wrangler@$WRANGLER_PKG_VERSION" "$@"
   fi
 }
 
@@ -51,14 +61,14 @@ upload_latest() {
     [ -f "$f" ] || continue
     name=$(basename "$f")
     echo "uploading $f -> $bucket/latest/$name"
-    run_wrangler r2 object put "$bucket/latest/$name" --file="$f"
+    run_wrangler r2 object put "$bucket/latest/$name" --remote --file="$f"
   done
   shopt -u nullglob
 }
 
 upload_history() {
   echo "uploading $db_path -> $bucket/history/$today/edgar.duckdb"
-  run_wrangler r2 object put "$bucket/history/$today/edgar.duckdb" --file="$db_path"
+  run_wrangler r2 object put "$bucket/history/$today/edgar.duckdb" --remote --file="$db_path"
 }
 
 clean_history() {
@@ -66,7 +76,7 @@ clean_history() {
   for i in $(seq $((RETENTION_DAYS + 1)) "$SCAN_DAYS"); do
     date_i=$(date -u -d "$today - $i days" +%Y-%m-%d)
     echo "deleting (if present) $bucket/history/$date_i/edgar.duckdb (older than $RETENTION_DAYS days)"
-    run_wrangler r2 object delete "$bucket/history/$date_i/edgar.duckdb"
+    run_wrangler r2 object delete "$bucket/history/$date_i/edgar.duckdb" --remote
   done
 }
 

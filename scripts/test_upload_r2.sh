@@ -3,8 +3,9 @@
 # one so this needs no Cloudflare access at all. Covers: which files get uploaded to latest/
 # (and which don't — a stray non-parquet/meta.json file in out-dir must be ignored), the
 # history/ upload, the 30-day retention boundary (which dates clean_history does and doesn't
-# touch), and that a wrangler failure — on either upload step — stops the script before
-# anything later runs.
+# touch), that a wrangler failure — on either upload step — stops the script before anything
+# later runs, and that every put/delete call carries --remote (TASKS.md T6: wrangler 4 writes to
+# a throwaway local store instead of the real bucket without it).
 #
 #   ./scripts/test_upload_r2.sh
 set -euo pipefail
@@ -116,6 +117,35 @@ check_count() {
   fi
 }
 
+# T6: wrangler 4's `r2 object put`/`delete` default to LOCAL storage unless --remote is given
+# (confirmed separately: it succeeds with no Cloudflare credentials at all and prints "Resource
+# location: local") — so every single put/delete call this script makes must carry --remote, or
+# nightly.yml would silently write to a throwaway local store and never touch the real bucket.
+check_all_remote() {
+  local desc="put and delete calls all pass --remote"
+  local line missing=0
+  while IFS= read -r line; do
+    case "$line" in
+      "r2 object put "* | "r2 object delete "*)
+        case " $line " in
+          *" --remote "*) ;;
+          *)
+            echo "       missing --remote: $line" >&2
+            missing=$((missing + 1))
+            ;;
+        esac
+        ;;
+    esac
+  done <"$FAKE_WRANGLER_LOG"
+  if [ "$missing" -eq 0 ]; then
+    echo "ok   - $desc"
+    pass=$((pass + 1))
+  else
+    echo "FAIL - $desc ($missing call(s) missing --remote, see above)"
+    fail=$((fail + 1))
+  fi
+}
+
 # 1. A normal run: uploads both parquet files and meta.json to latest/, never notes.txt; uploads
 #    the duckdb file to history/<today>/; runs the retention cleanup.
 check "a normal run succeeds" "ok" 0
@@ -124,6 +154,7 @@ check_log "  -> uploads summary.parquet to latest/" "test-bucket/latest/summary.
 check_log "  -> uploads meta.json to latest/" "test-bucket/latest/meta.json" yes
 check_log "  -> never uploads notes.txt (not *.parquet or meta.json)" "notes.txt" no
 check_log "  -> uploads the duckdb file to history/<today>/" "test-bucket/history/$TODAY/edgar.duckdb" yes
+check_all_remote
 
 # 2. The 30-day retention boundary: with today fixed at 2026-12-28, clean_history must delete
 #    history dates 31..60 days old (2026-11-27 through 2026-10-29) and must NOT touch 30 days old
