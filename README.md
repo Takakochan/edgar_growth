@@ -34,9 +34,15 @@ Everything except `tag_map.csv` is rebuilt from scratch each run.
 
 ## Dev loop
 
+```bash
+pip install -r scripts/requirements.txt  # once, for scripts/test_site_queries.py's Python duckdb
+```
+
 `./scripts/loop.sh` runs tests, builds, ingests the companies listed in `tests/expected.csv`
 (from `tests/fixtures/`, created from `data/companyfacts.zip` on first run) and runs `verify`.
-Exit code 0 = all expected values match and no anomaly check fails. Rules for AI agents are in `CLAUDE.md`.
+Exit code 0 = all expected values match and no anomaly check fails. `loop.sh` checks for the
+Python package above itself and tells you to run the `pip install` if it's missing, rather than
+failing confusingly partway through. Rules for AI agents are in `CLAUDE.md`.
 
 ## Local use
 
@@ -106,19 +112,23 @@ generated output, not committed (see `.gitignore`).
 
 `.github/workflows/nightly.yml` runs nightly (and on manual dispatch):
 
-1. Downloads `companyfacts.zip` and `company_tickers.json` from SEC.
-2. Runs `./scripts/loop.sh` (tests, build, ingest the `tests/expected.csv` companies from the
+1. Sets up Python (`actions/setup-python`) and `pip install -r scripts/requirements.txt`, so
+   `loop.sh`'s "site queries" step (`scripts/test_site_queries.py`) has the `duckdb` package.
+2. Downloads `companyfacts.zip` and `company_tickers.json` from SEC.
+3. Runs `./scripts/loop.sh` (tests, build, ingest the `tests/expected.csv` companies from the
    committed `tests/fixtures/`, `verify`) — the same gate as the local dev loop, and it builds
    `target/release/edgar_growth` for the next step. The workflow stops here if it fails.
-3. Runs the real `ingest` against the downloaded data, with `--xbrl-cache data/xbrl_cache`
+4. Runs the real `ingest` against the downloaded data, with `--xbrl-cache data/xbrl_cache`
    (carried between nightly runs via `actions/cache`, so repeat SEC fetches for stale companies
    stay rare) and `--llm-limit` from the `llm_limit` workflow-dispatch input (default `1000`,
    enough for one run to clear the ~650 pending LLM jobs at the time this was last checked).
-4. Writes `ingest`'s per-metric/xbrl/LLM/skip summary to the run's job summary
-   (`$GITHUB_STEP_SUMMARY`).
-5. Commits `tag_map.csv` if it changed, and uploads the exported Parquet files to the
+5. Writes `ingest`'s per-metric/xbrl/LLM/skip summary to the run's job summary
+   (`$GITHUB_STEP_SUMMARY`), then runs `verify` against the real `data/edgar.duckdb` and writes
+   its summary too — a FAIL here stops the workflow before anything below is committed or
+   published.
+6. Commits `tag_map.csv` if it changed, and uploads the exported Parquet files to the
    `data-latest` release.
-6. Copies the exported Parquet and `meta.json` into `site/data`, refuses to continue if any file
+7. Copies the exported Parquet and `meta.json` into `site/data`, refuses to continue if any file
    there is at or over Cloudflare Pages' 25 MiB per-file limit, then deploys `site/` to Cloudflare
    Pages (creating the `edgar-growth` project first if it doesn't exist yet).
 

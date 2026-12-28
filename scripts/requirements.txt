@@ -1,0 +1,3 @@
+# scripts/test_site_queries.py's only dependency. Pinned exactly (not >=) so a newer duckdb
+# release can't silently change query results or behavior out from under the dev loop or CI.
+duckdb==2.0.1

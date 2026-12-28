@@ -52,6 +52,14 @@ jobs:
         with:
           cache-on-failure: true
 
+      # loop.sh's "site queries" step (scripts/test_site_queries.py) needs the Python duckdb
+      # package — missing here before, which only surfaced as a ModuleNotFoundError deep inside
+      # loop.sh, well after ingest had already run.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r scripts/requirements.txt
+
       # Carries data/xbrl_cache/{accn}.xml between nightly runs so ingest's SEC fetches for
       # stale companies (CLAUDE.md item 6b) stay rare instead of re-fetching the same filings
       # every night. Scoped per workflow so a failed run's partial cache still saves.

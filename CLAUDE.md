@@ -415,6 +415,18 @@ revenue では LLM を使わない方針（上記「人が確認したこと」�
   行を抜き出して `$GITHUB_STEP_SUMMARY` に書く（"Write ingest summary" と同じ、grep で抜き出す
   やり方）。WARN の件数は、この最後の `verify:` 行の中に含まれる形で Summary に出る。
 
+nightly の "site queries" が Python の `duckdb` が無くて落ちた件も対応済み（ユーザー指摘、
+2026-12-28）：手元ではすでに `pip install` 済みだったため気づかなかった。
+- `scripts/requirements.txt` を新規追加（`duckdb==2.0.1` のみ、バージョン固定）。
+- `scripts/loop.sh` の最初（check_protected より前）に `python3 -I -c "import duckdb"` で確認する
+  `== python requirements` ステップを追加。無ければ「pip install -r scripts/requirements.txt を
+  実行してください」と出して exit 2（準備不足の既定の終了コード）。`duckdb` の無い venv を作って
+  実際にこのメッセージと exit 2 が出ることを確認した。
+- `.github/workflows/nightly.yml` に `actions/setup-python@v5`（3.12）+
+  `pip install -r scripts/requirements.txt` を、loop.sh を呼ぶより前に追加。
+- README の「Dev loop」節に `pip install -r scripts/requirements.txt` を追記し、
+  「GitHub Actions setup」の手順一覧も新しいステップ順に合わせて更新。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。

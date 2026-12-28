@@ -16,6 +16,15 @@ exec > >(tee "$LOG") 2>&1
 TICKERS=$(grep -v '^#' tests/expected.csv | tail -n +2 | cut -d, -f1 | sort -u | tr '\n' ' ')
 echo "tickers: $TICKERS"
 
+# ---- Python の依存（scripts/test_site_queries.py が使う duckdb）が入っているか確認。
+# 入っていないと pass 1 まで進んでから "site queries" のステップで初めて気づくことになる
+# （実際に GitHub Actions の nightly でこれが起きた：手元では別に pip install 済みだった）。
+echo "== python requirements"
+python3 -I -c "import duckdb" 2>/dev/null || {
+  echo "Python の 'duckdb' パッケージが入っていません。pip install -r scripts/requirements.txt を実行してください。"
+  exit 2
+}
+
 # ---- 守るファイルのチェック（scripts/check_protected.sh）自体のテスト
 echo "== check_protected"
 ./scripts/test_check_protected.sh
