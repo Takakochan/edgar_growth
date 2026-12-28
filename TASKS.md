@@ -12,7 +12,7 @@
 
 ## 作業
 
-- [ ] T0 ⏸人の確認待ち：配信のテストを先に書く（実装はしない）
+- [x] T0 ⏸人の確認待ち：配信のテストを先に書く（実装はしない）
   - scripts/test_r2_serving.py を作る。wrangler pages dev（ローカルの R2 の模擬、--r2 DATA）を起動し、
     loop.sh の書き出し（data/loop_export）を模擬の R2 の latest/ に入れて、次を確かめる：
     - GET /data/growth.parquet が 200 で、中身がファイルと同じ
