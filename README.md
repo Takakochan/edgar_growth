@@ -1,15 +1,33 @@
 # edgar_growth
 
-Nightly pipeline: SEC EDGAR `companyfacts.zip` → DuckDB → growth tables (Parquet), with a
-Nebius Token Factory fallback for companies whose XBRL tags aren't in the built-in lists.
+Compare the growth of companies that file with the SEC, in one place.
+**Live site: https://edgar-growth.pages.dev**
 
-## How it works
+Each company can label the same financial figure differently in its SEC filings.
+This pipeline loads filings for 21,115 companies, matches those labels to common
+metrics, and publishes a page where you can search for a company and compare it
+with up to 4 similar ones.
+
+**How it works:** SEC data → Rust and DuckDB → Parquet files → a search page that
+runs in the browser. A fixed list of known labels is used first. An LLM is asked
+only when the list has no answer, and never for revenue or total assets.
+
+**How it is tested:** each nightly run first checks the results for 5 companies against
+expected values in `tests/expected.csv`, then runs checks on the full data. In a
+sample of 100 companies, at most 2 of the LLM's 6 revenue choices were right, so I
+turned it off for revenue.
+
+**How it was built:** with AI coding tools. CI fails if an agent's commit changes
+the expected values.
+
+## How it works in detail
 
 1. **Pass 1** — for every company and metric (`src/metrics.rs`), take annual values from
    `tag_map.csv` if there is a row, otherwise merge the known tags in priority order.
    Only annual forms (10-K, 20-F, 40-F and amendments), ~1-year periods for flows,
    latest `filed` wins per period end (restatements replace originals).
-2. **LLM fallback** — for (company, metric) pairs with no value, pick up to 20 candidate
+2. **LLM fallback** — never used for `revenue` or `total_assets`, which stay empty if the
+   built-in rules find nothing. For other (company, metric) pairs with no value, pick up to 20 candidate
    tags and ask `Qwen/Qwen3-30B-A3B-Instruct-2507`. The JSON schema's `enum` is exactly the
    candidate IDs plus `NONE`, so the model can't invent a tag. Answers go into `tag_map.csv`
    and are never asked again. Listed companies (with a ticker) are asked first.
