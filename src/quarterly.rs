@@ -240,13 +240,46 @@ fn nearby_end<'a, T>(by_end: &BTreeMap<NaiveDate, &'a T>, target: NaiveDate) -> 
         .map(|(_, &q)| q)
 }
 
+/// Collapses near-duplicate annual points that really describe the same fiscal year, reported
+/// with a `period_end` a day or two apart across different filings — a 52/53-week fiscal
+/// calendar: the comparative figure in a *later* 10-K can use that year's own day-of-week-based
+/// year-end instead of the one the original filing used for the same year (TASKS.md Q9, found
+/// against the full dataset — e.g. cik 914025's operating_income: the original 10-K reports
+/// fiscal 2019 ending 2019-03-31, filed 2019-05-17; the next year's 10-K restates the same
+/// fiscal year's comparative as ending 2019-03-30, filed 2021-05-18 — same value, -$109,295,000,
+/// one day apart). Without this, `derive_q4` resolves a full Q1-Q4 chain once per near-duplicate
+/// annual point, and since Q1-Q3 are recovered from the *same* underlying quarterly facts
+/// either way, that produced exact duplicate (cik, metric, period_end) quarterly rows — only Q4
+/// itself differed, by the 1-2 day gap between the near-duplicate annual points, which the
+/// quarterly_duplicate check's exact period_end match doesn't catch, but which still polluted
+/// the output with a spurious extra Q4 row per such pair. Same 5-day tolerance `nearby_end`
+/// already uses for chain-matching; keeps the latest-filed point, matching
+/// `group_period_facts`' own restatement-wins convention.
+fn dedupe_annual(annual: &[facts::Point]) -> Vec<facts::Point> {
+    let mut sorted: Vec<&facts::Point> = annual.iter().collect();
+    sorted.sort_by_key(|a| a.end);
+    let mut out: Vec<facts::Point> = Vec::new();
+    for a in sorted {
+        match out.last_mut() {
+            Some(prev) if (a.end - prev.end).num_days().abs() <= 5 => {
+                if a.filed > prev.filed {
+                    *prev = a.clone();
+                }
+            }
+            _ => out.push(a.clone()),
+        }
+    }
+    out
+}
+
 pub fn derive_q4(quarters: &[QuarterPoint], annual: &[facts::Point], metric: &Metric) -> Vec<QuarterPoint> {
     if metric.per_share {
         return Vec::new();
     }
+    let annual = dedupe_annual(annual);
     let by_end: BTreeMap<NaiveDate, &QuarterPoint> = quarters.iter().map(|q| (q.end, q)).collect();
     let mut out = Vec::new();
-    for a in annual {
+    for a in &annual {
         let Some((&q3_end, &q3)) =
             by_end.range(..a.end).rev().find(|&(&end, _)| (80..=100).contains(&(a.end - end).num_days()))
         else {
@@ -764,6 +797,40 @@ mod tests {
         assert_eq!(q4[0].value, 46.0 - (10.0 + 11.0 + 12.0));
         assert_eq!(q4[1].end, NaiveDate::from_ymd_opt(2025, 12, 31).unwrap());
         assert_eq!(q4[1].value, 460.0 - (100.0 + 110.0 + 120.0));
+    }
+
+    /// Two annual points a day apart but with the same value are really the same fiscal year,
+    /// reported with a shifted comparative end date in a later filing (TASKS.md Q9, found
+    /// against the full dataset — cik 914025's real operating_income: 2019-03-31 filed
+    /// 2019-05-17 vs. 2019-03-30 filed 2021-05-18, same value, -$109,295,000). Before this fix,
+    /// derive_q4 resolved one Q4 chain per near-duplicate, and since Q1-Q3 are recovered from
+    /// the same underlying quarterly facts either way, label_fiscal_quarters pushed exact
+    /// duplicate (fiscal_quarter, period_end) rows for Q1-Q3 — only Q4 itself differed, by the
+    /// 1-2 day gap, so it slipped past the exact-period_end quarterly_duplicate check while
+    /// still polluting the output with a spurious extra Q4 row.
+    #[test]
+    fn derive_q4_collapses_near_duplicate_annual_points_for_the_same_fiscal_year() {
+        let quarters = vec![
+            qp("2018-04-01", "2018-06-30", 10.0),
+            qp("2018-07-01", "2018-09-30", 11.0),
+            qp("2018-10-01", "2018-12-31", 12.0),
+        ];
+        let mut original = ann("2019-03-31", 46.0);
+        original.filed = "2019-05-17".to_string();
+        let mut restated = ann("2019-03-30", 46.0);
+        restated.filed = "2021-05-18".to_string();
+        let annual = vec![original, restated];
+
+        let q4 = derive_q4(&quarters, &annual, by_key("revenue").unwrap());
+        assert_eq!(q4.len(), 1, "two near-duplicate annual points for one fiscal year must resolve to one Q4, not two");
+        assert_eq!(
+            q4[0].end,
+            NaiveDate::from_ymd_opt(2019, 3, 30).unwrap(),
+            "the later-filed point wins, matching group_period_facts' own restatement convention"
+        );
+
+        let labeled = label_fiscal_quarters(&quarters, &annual, by_key("revenue").unwrap());
+        assert_eq!(labeled.len(), 4, "Q1-Q3 must not be recovered twice just because two annual points resolved to the same chain");
     }
 
     /// 10-Q and 10-K instant facts (no start) merge into one series; a 10-K's own total_assets
