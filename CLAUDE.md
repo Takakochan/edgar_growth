@@ -564,6 +564,28 @@ src/verify.rsにも同じ不変条件のチェックを足し、全社のnightly
 出す）。README に「Quarterly and TTM data」節を追加し、「How it works」「Search screen」の各節も
 この機能に触れるよう更新した。
 
+運用の改善と銀行の売上（TASKS.md R1〜）：
+R1は確認のみで対応済み（2026-12-28）：nightly.yml の concurrency（group: nightly-edgar,
+cancel-in-progress: false）は最初のコミットからすでに入っており、「後から来たものは前のものを
+止めずに終わるのを待つ」という要件をすでに満たしていた。コードの変更は不要、actionlint・
+loop.sh・check_protected.sh で確認しただけ。
+R2（公開されていない XBRL を毎回取りに行かない）も対応済み：`src/xbrl.rs` に
+`FailedCache`（`data/xbrl_cache/failed.csv`、列は cik, accn, date）を追加。SEC が index.json
+または実体ファイルで 404 を返した filing は `FetchOutcome::NotPublished`（通常のエラーや
+「instance document 自体が無い」場合とは別の種類として区別）として検出し、今日の日付で記録する。
+`xbrl::load` はキャッシュファイルの有無を見る前に、まず `FailedCache` にこの (cik, accn) が
+30日以内に記録されていないかを見て、あれば `Fetcher` を一切呼ばずに `Loaded::SkippedKnownMissing`
+を返す（`ingest` の出力では「skipped (known missing)」として別カウント）。30日を過ぎれば通常どおり
+取得を試みる。一度でも取得に成功した filing は記録を消す（後でまた 404 になれば新しい30日の
+猶予が始まる）。ユニットテストはすべて本物の SEC へは繋がず、(1) ローカルの TCP サーバーで 404 を
+模して `Fetcher::fetch` が `NotPublished` を返すこと、(2) その `load()` が `FailedCache` に記録を
+残すこと、(3) 一度記録されたものは `Fetcher` を渡さなくても（＝そもそも呼ばれないことが構造的に
+保証される形で）30日以内はスキップされ、30日を過ぎると通常の経路に戻ること、(4) `save`/`load`
+の CSV の往復、(5) 何も変わっていなければ `save` がディレクトリすら作らないこと、(6) 取得に
+成功すれば記録が消えること、を確認（src/xbrl.rs のテスト16本、うち8本が新規）。
+nightly.yml の `data/xbrl_cache` の cache ステップは行ごとではなくディレクトリ単位で保存するため、
+`failed.csv` もコードの変更なしにそのまま同じキャッシュに乗る（コメントで明記した）。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。

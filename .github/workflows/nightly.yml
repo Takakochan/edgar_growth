@@ -62,7 +62,10 @@ jobs:
 
       # Carries data/xbrl_cache/{accn}.xml between nightly runs so ingest's SEC fetches for
       # stale companies (CLAUDE.md item 6b) stay rare instead of re-fetching the same filings
-      # every night. Scoped per workflow so a failed run's partial cache still saves.
+      # every night. Also carries data/xbrl_cache/failed.csv (TASKS.md R2: filings SEC 404'd,
+      # so a never-public one isn't re-fetched every night either) — it lives in the same
+      # directory, so this one cache entry covers both. Scoped per workflow so a failed run's
+      # partial cache still saves.
       - uses: actions/cache@v6
         with:
           path: data/xbrl_cache

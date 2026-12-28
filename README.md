@@ -115,8 +115,14 @@ Pass `--xbrl-offline` to use only what's already cached and never contact SEC â€
 `scripts/loop.sh` always does, pointed at the small fixtures in `tests/fixtures/xbrl/`, so the
 dev loop never needs `SEC_USER_AGENT` and never reaches the network.
 
+A filing SEC answers 404 for (not public, e.g. embargoed or not yet indexed) is recorded, with
+today's date, in `data/xbrl_cache/failed.csv`. For 30 days after that, `ingest` doesn't ask SEC
+about it again â€” it's counted as "skipped (known missing)" instead. After 30 days it's fetched
+again (filings do occasionally show up late); a successful fetch also clears the record right
+away, for the same reason.
+
 `ingest`'s last line reports how many companies this covered: `xbrl: N from SEC, M from cache,
-K failed`.
+J skipped (known missing), K failed`.
 
 ## Search screen (site/)
 

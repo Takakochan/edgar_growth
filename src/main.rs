@@ -241,7 +241,9 @@ fn ingest(a: IngestArgs) -> Result<()> {
     let mut asked_llm: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut llm_disabled_none: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut fetcher: Option<xbrl::Fetcher> = None;
-    let (mut xbrl_cached, mut xbrl_fetched, mut xbrl_failed) = (0usize, 0usize, 0usize);
+    let (mut xbrl_cached, mut xbrl_fetched, mut xbrl_failed, mut xbrl_known_missing) = (0usize, 0usize, 0usize, 0usize);
+    let mut xbrl_failed_cache = xbrl::FailedCache::load(&a.xbrl_cache)?;
+    let xbrl_today = chrono::Utc::now().date_naive();
     let mut sub_archive = a.submissions.as_ref().map(|p| submissions::open(p)).transpose()?;
     {
         let mut facts_app = conn.appender("facts_stage")?;
@@ -289,7 +291,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
                         // up stale (or --xbrl-offline is set, when fetcher stays None forever).
                         fetcher = Some(xbrl::Fetcher::new()?);
                     }
-                    match xbrl::load(cik, accn, &a.xbrl_cache, fetcher.as_ref()) {
+                    match xbrl::load(cik, accn, &a.xbrl_cache, fetcher.as_ref(), &mut xbrl_failed_cache, xbrl_today) {
                         Ok(xbrl::Loaded::Cached(xml)) => {
                             xbrl_cached += 1;
                             facts::merge_xbrl(&mut f, &xbrl::parse(&xml), form, filed, accn, la.end);
@@ -299,6 +301,9 @@ fn ingest(a: IngestArgs) -> Result<()> {
                             facts::merge_xbrl(&mut f, &xbrl::parse(&xml), form, filed, accn, la.end);
                         }
                         Ok(xbrl::Loaded::NotFound) => {}
+                        Ok(xbrl::Loaded::SkippedKnownMissing) => {
+                            xbrl_known_missing += 1;
+                        }
                         Err(e) => {
                             xbrl_failed += 1;
                             eprintln!("  xbrl fetch failed for CIK {cik} accn {accn}: {e:#}");
@@ -360,6 +365,9 @@ fn ingest(a: IngestArgs) -> Result<()> {
         comp_app.flush()?;
         quarterly_app.flush()?;
     }
+    // Written once here, right after pass 1, so a 404 learned this run is remembered even if
+    // something later in `ingest` fails (TASKS.md R2).
+    xbrl_failed_cache.save()?;
     eprintln!(
         "pass 1: {companies} companies, {points} annual values, {skipped} skipped ({skipped_listed} of them listed), {} unresolved (company, metric) pairs",
         jobs.len()
@@ -391,7 +399,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
             db::write_meta(&conn, dir)?;
             eprintln!("exported Parquet to {}", dir.display());
         }
-        eprintln!("xbrl: {xbrl_fetched} from SEC, {xbrl_cached} from cache, {xbrl_failed} failed");
+        eprintln!("xbrl: {xbrl_fetched} from SEC, {xbrl_cached} from cache, {xbrl_known_missing} skipped (known missing), {xbrl_failed} failed");
         print_llm_stats(&asked_llm, &llm_disabled_none);
         return Ok(());
     }
@@ -471,7 +479,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
         db::write_meta(&conn, dir)?;
         eprintln!("exported Parquet to {}", dir.display());
     }
-    eprintln!("xbrl: {xbrl_fetched} from SEC, {xbrl_cached} from cache, {xbrl_failed} failed");
+    eprintln!("xbrl: {xbrl_fetched} from SEC, {xbrl_cached} from cache, {xbrl_known_missing} skipped (known missing), {xbrl_failed} failed");
     print_llm_stats(&asked_llm, &llm_disabled_none);
     Ok(())
 }

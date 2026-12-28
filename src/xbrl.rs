@@ -9,6 +9,7 @@
 //! prefix bound to it even when the taxonomy itself (e.g. ifrs-full) hasn't.
 
 use anyhow::{Context, Result, bail};
+use chrono::NaiveDate;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
@@ -21,6 +22,10 @@ use std::time::{Duration, Instant};
 const SEC_BASE: &str = "https://www.sec.gov/Archives/edgar/data";
 /// Comfortably under the "fewer than 10 requests a second" limit asked for.
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(120);
+/// TASKS.md R2: a filing SEC answered 404 for stays "known missing" this long before we ask
+/// again — most are embargoed/never-public documents that won't appear later, but filings do
+/// occasionally show up after a delay, so we don't skip them forever.
+const KNOWN_MISSING_DAYS: i64 = 30;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedFact {
@@ -258,23 +263,112 @@ fn cache_path(cache_dir: &Path, accn: &str) -> PathBuf {
 pub enum Loaded {
     Cached(String),
     Fetched(String),
-    /// No cached copy, and either we're offline or the filing has no instance document.
+    /// No cached copy, and either we're offline or the filing has no instance document (never
+    /// fetched, so nothing to remember for next time).
     NotFound,
+    /// SEC answered 404 for this filing within the last `KNOWN_MISSING_DAYS` days (recorded in
+    /// `FailedCache`), so we didn't ask again this run.
+    SkippedKnownMissing,
 }
 
 /// The instance document for one filing: from `cache_dir` if already saved there, else (if
-/// `fetcher` is given) fetched from SEC and cached. The dev loop and tests always pass
-/// `fetcher = None` with `cache_dir` pointed at `tests/fixtures/xbrl`, so they never reach SEC.
-pub fn load(cik: u64, accn: &str, cache_dir: &Path, fetcher: Option<&Fetcher>) -> Result<Loaded> {
+/// `fetcher` is given, and the filing isn't recorded in `failed` as recently 404'd) fetched from
+/// SEC and cached. The dev loop and tests always pass `fetcher = None` with `cache_dir` pointed
+/// at `tests/fixtures/xbrl`, so they never reach SEC.
+pub fn load(
+    cik: u64,
+    accn: &str,
+    cache_dir: &Path,
+    fetcher: Option<&Fetcher>,
+    failed: &mut FailedCache,
+    today: NaiveDate,
+) -> Result<Loaded> {
     let path = cache_path(cache_dir, accn);
     if path.exists() {
         return Ok(Loaded::Cached(std::fs::read_to_string(&path).with_context(|| format!("{path:?}"))?));
     }
+    if failed.is_known_missing(cik, accn, today) {
+        return Ok(Loaded::SkippedKnownMissing);
+    }
     let Some(fetcher) = fetcher else { return Ok(Loaded::NotFound) };
-    let Some(xml) = fetcher.fetch(cik, accn)? else { return Ok(Loaded::NotFound) };
-    std::fs::create_dir_all(cache_dir)?;
-    std::fs::write(&path, &xml)?;
-    Ok(Loaded::Fetched(xml))
+    match fetcher.fetch(cik, accn)? {
+        FetchOutcome::Found(xml) => {
+            std::fs::create_dir_all(cache_dir)?;
+            std::fs::write(&path, &xml)?;
+            failed.clear(cik, accn);
+            Ok(Loaded::Fetched(xml))
+        }
+        FetchOutcome::NoInstanceDoc => Ok(Loaded::NotFound),
+        FetchOutcome::NotPublished => {
+            failed.record(cik, accn, today);
+            Ok(Loaded::NotFound)
+        }
+    }
+}
+
+/// `data/xbrl_cache/failed.csv`: filings SEC answered 404 for, with the date we found that out,
+/// so a stale, never-public filing isn't re-fetched every night (TASKS.md R2). Read once at the
+/// start of `ingest` and saved once at the end — callers decide when `save` runs.
+pub struct FailedCache {
+    path: PathBuf,
+    entries: HashMap<(u64, String), NaiveDate>,
+    dirty: bool,
+}
+
+impl FailedCache {
+    /// Reads `cache_dir/failed.csv` if it exists; an empty cache (nothing recorded yet, or the
+    /// directory doesn't exist yet) is not an error.
+    pub fn load(cache_dir: &Path) -> Result<Self> {
+        let path = cache_dir.join("failed.csv");
+        let mut entries = HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines().skip(1) {
+                let mut parts = line.splitn(3, ',');
+                let (Some(cik), Some(accn), Some(date)) = (parts.next(), parts.next(), parts.next()) else { continue };
+                let (Ok(cik), Ok(date)) = (cik.parse::<u64>(), NaiveDate::parse_from_str(date, "%Y-%m-%d")) else {
+                    continue;
+                };
+                entries.insert((cik, accn.to_string()), date);
+            }
+        }
+        Ok(FailedCache { path, entries, dirty: false })
+    }
+
+    pub fn is_known_missing(&self, cik: u64, accn: &str, today: NaiveDate) -> bool {
+        self.entries.get(&(cik, accn.to_string())).is_some_and(|d| (today - *d).num_days() < KNOWN_MISSING_DAYS)
+    }
+
+    fn record(&mut self, cik: u64, accn: &str, today: NaiveDate) {
+        if self.entries.insert((cik, accn.to_string()), today) != Some(today) {
+            self.dirty = true;
+        }
+    }
+
+    /// A filing that fetched fine is no longer "known missing" — drop it so a later 404 (e.g.
+    /// SEC pulls a since-corrected filing) gets its own fresh 30-day window.
+    fn clear(&mut self, cik: u64, accn: &str) {
+        if self.entries.remove(&(cik, accn.to_string())).is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// Writes `failed.csv` back if anything changed since `load`; a no-op (and no directory
+    /// creation) when nothing did.
+    pub fn save(&self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = String::from("cik,accn,date\n");
+        let mut rows: Vec<(&(u64, String), &NaiveDate)> = self.entries.iter().collect();
+        rows.sort();
+        for ((cik, accn), date) in rows {
+            out.push_str(&format!("{cik},{accn},{date}\n"));
+        }
+        std::fs::write(&self.path, out).with_context(|| format!("{:?}", self.path))
+    }
 }
 
 #[derive(Deserialize)]
@@ -343,12 +437,18 @@ impl Fetcher {
     }
 
     /// Finds and downloads the filing's primary XBRL instance document (`*_htm.xml`, or
-    /// `EX-101.INS` in older filings) from SEC's per-filing file index.
-    fn fetch(&self, cik: u64, accn: &str) -> Result<Option<String>> {
+    /// `EX-101.INS` in older filings) from SEC's per-filing file index. A 404 on either request
+    /// — the filing isn't public, e.g. not yet indexed or embargoed — is reported as
+    /// `NotPublished` rather than an error, so the caller can remember it (`FailedCache`)
+    /// instead of treating it like a transient failure worth retrying every run.
+    fn fetch(&self, cik: u64, accn: &str) -> Result<FetchOutcome> {
         let nodash = accn.replace('-', "");
         let base = format!("{}/{cik}/{nodash}", self.base);
-        let idx: IndexJson =
-            self.get(&format!("{base}/index.json"))?.error_for_status()?.json().context("parse index.json")?;
+        let resp = self.get(&format!("{base}/index.json"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(FetchOutcome::NotPublished);
+        }
+        let idx: IndexJson = resp.error_for_status()?.json().context("parse index.json")?;
         let name = idx
             .directory
             .item
@@ -356,10 +456,24 @@ impl Fetcher {
             .find(|i| i.name.ends_with("_htm.xml"))
             .or_else(|| idx.directory.item.iter().find(|i| i.kind == "EX-101.INS"))
             .map(|i| i.name.clone());
-        let Some(name) = name else { return Ok(None) };
-        let xml = self.get(&format!("{base}/{name}"))?.error_for_status()?.text()?;
-        Ok(Some(xml))
+        let Some(name) = name else { return Ok(FetchOutcome::NoInstanceDoc) };
+        let resp = self.get(&format!("{base}/{name}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(FetchOutcome::NotPublished);
+        }
+        let xml = resp.error_for_status()?.text()?;
+        Ok(FetchOutcome::Found(xml))
     }
+}
+
+/// What asking SEC for one filing's instance document came back with.
+enum FetchOutcome {
+    Found(String),
+    /// The filing's index has no XBRL instance document listed at all (not a 404 — the filing
+    /// itself exists, it just predates XBRL or omits one).
+    NoInstanceDoc,
+    /// SEC answered 404: the filing isn't public (yet, or at all).
+    NotPublished,
 }
 
 #[cfg(test)]
@@ -471,15 +585,165 @@ mod tests {
         assert!((rev.val - 3_809_054_300_000.0).abs() < 1.0);
     }
 
+    fn test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("edgar_xbrl_test_{name}_{}", std::process::id()))
+    }
+
+    fn today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()
+    }
+
     #[test]
     fn load_reads_cache_without_touching_network() {
-        let dir = std::env::temp_dir().join(format!("edgar_xbrl_test_{}", std::process::id()));
+        let dir = test_dir("cache");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("0001-25-000001.xml"), "<xbrl/>").unwrap();
-        let got = load(1, "0001-25-000001", &dir, None).unwrap();
+        let mut failed = FailedCache::load(&dir).unwrap();
+        let got = load(1, "0001-25-000001", &dir, None, &mut failed, today()).unwrap();
         assert!(matches!(got, Loaded::Cached(ref s) if s == "<xbrl/>"));
-        let miss = load(1, "0001-25-999999", &dir, None).unwrap();
+        let miss = load(1, "0001-25-999999", &dir, None, &mut failed, today()).unwrap();
         assert!(matches!(miss, Loaded::NotFound));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASKS.md R2: once a filing is recorded as 404'd, `load` must not need a `Fetcher` at all
+    /// to decide to skip it — proof that the skip happens before any network attempt, not just
+    /// that a particular mock fetcher went unused.
+    #[test]
+    fn load_skips_a_known_missing_filing_without_a_fetcher() {
+        let dir = test_dir("known_missing");
+        let mut failed = FailedCache::load(&dir).unwrap();
+        failed.record(1, "0001-25-000002", today());
+
+        let got = load(1, "0001-25-000002", &dir, None, &mut failed, today()).unwrap();
+        assert!(matches!(got, Loaded::SkippedKnownMissing));
+    }
+
+    /// After `KNOWN_MISSING_DAYS`, a known-missing filing is fair game again — here that falls
+    /// through to the ordinary "no fetcher" path rather than `SkippedKnownMissing`, which is
+    /// exactly the proof that the 30-day window, not the record itself, controls the skip.
+    #[test]
+    fn load_retries_a_known_missing_filing_after_30_days() {
+        let dir = test_dir("retry_after_30_days");
+        let mut failed = FailedCache::load(&dir).unwrap();
+        failed.record(1, "0001-25-000003", today());
+
+        let still_within = today() + chrono::Duration::days(29);
+        assert!(matches!(load(1, "0001-25-000003", &dir, None, &mut failed, still_within).unwrap(), Loaded::SkippedKnownMissing));
+
+        let past_window = today() + chrono::Duration::days(30);
+        assert!(matches!(load(1, "0001-25-000003", &dir, None, &mut failed, past_window).unwrap(), Loaded::NotFound));
+    }
+
+    #[test]
+    fn failed_cache_round_trips_through_save_and_load() {
+        let dir = test_dir("round_trip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut failed = FailedCache::load(&dir).unwrap();
+        failed.record(320193, "0000320193-26-000001", today());
+        failed.record(789019, "0000789019-26-000002", today());
+        failed.save().unwrap();
+
+        let reloaded = FailedCache::load(&dir).unwrap();
+        assert!(reloaded.is_known_missing(320193, "0000320193-26-000001", today()));
+        assert!(reloaded.is_known_missing(789019, "0000789019-26-000002", today()));
+        assert!(!reloaded.is_known_missing(999999, "0000999999-26-000003", today()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `save` with nothing recorded (or nothing changed since `load`) must not create the cache
+    /// directory — ingest runs that never hit a 404 shouldn't leave a stray `failed.csv` around.
+    #[test]
+    fn failed_cache_save_is_a_noop_when_nothing_changed() {
+        let dir = test_dir("noop_save");
+        let failed = FailedCache::load(&dir).unwrap();
+        failed.save().unwrap();
+        assert!(!dir.exists());
+    }
+
+    /// A filing that fetches fine, more than 30 days after a previous 404, is no longer "known
+    /// missing" afterwards — `load` must clear the stale record on a successful fetch, not just
+    /// leave it to expire on its own.
+    #[test]
+    fn load_clears_a_known_missing_record_once_the_filing_fetches_fine() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).unwrap();
+                let body = r#"{"directory":{"item":[{"name":"doc_htm.xml","type":"EX-101.INS"}]}}"#;
+                stream
+                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                    .unwrap();
+            }
+        });
+
+        let fetcher = Fetcher::build(&format!("http://{addr}"), "edgar_growth-test (contact@example.invalid)").unwrap();
+        let dir = test_dir("clears_after_success");
+        let mut failed = FailedCache::load(&dir).unwrap();
+        failed.record(1, "0001-25-000004", today());
+
+        let past_window = today() + chrono::Duration::days(30);
+        let got = load(1, "0001-25-000004", &dir, Some(&fetcher), &mut failed, past_window).unwrap();
+        assert!(matches!(got, Loaded::Fetched(_)));
+        assert!(!failed.is_known_missing(1, "0001-25-000004", past_window));
+
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The actual "fake fetch" SEC never sees: a local server answering 404 for the filing
+    /// index, proving `Fetcher::fetch` reports that as `NotPublished` rather than an error —
+    /// the distinction `load` relies on to decide what goes into `failed.csv`.
+    #[test]
+    fn fetch_reports_404_as_not_published_not_an_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+
+        let fetcher = Fetcher::build(&format!("http://{addr}"), "edgar_growth-test (contact@example.invalid)").unwrap();
+        let outcome = fetcher.fetch(1, "0001-25-000005").unwrap();
+        assert!(matches!(outcome, FetchOutcome::NotPublished));
+        let _ = handle.join();
+    }
+
+    /// End-to-end against the same fake 404 server: `load` must both report `NotFound` (nothing
+    /// to merge) *and* leave the filing recorded in `FailedCache`, so the next run's `load` call
+    /// skips it without asking SEC again (checked by `load_skips_a_known_missing_filing_without_a_fetcher`).
+    #[test]
+    fn load_records_a_404_into_the_failed_cache() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+
+        let fetcher = Fetcher::build(&format!("http://{addr}"), "edgar_growth-test (contact@example.invalid)").unwrap();
+        let dir = test_dir("records_404");
+        let mut failed = FailedCache::load(&dir).unwrap();
+        let got = load(1, "0001-25-000006", &dir, Some(&fetcher), &mut failed, today()).unwrap();
+        assert!(matches!(got, Loaded::NotFound));
+        assert!(failed.is_known_missing(1, "0001-25-000006", today()));
+        let _ = handle.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

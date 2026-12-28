@@ -152,6 +152,23 @@ yoy_missing のうち 21,560 行は、前年同期の値が 0 だった（0 で�
     check_protected.sh origin/main..HEAD exit 0 も確認。コード変更がないので、loop.sh の
     中で actionlint を回す仕組みは作っていない（次に nightly.yml を変えるとき、必要なら
     足す）。
-- [ ] R2：公開されていない XBRL を毎回取りに行かないようにする。取得に失敗したもの（404）を data/xbrl_cache/failed.csv に日付付きで記録し、30 日以内のものは取りに行かずに「skipped (known missing)」と数えて表示する。30 日を過ぎたら取りに行き直す。偽の取得の仕組みでテストする（SEC には触らない）。nightly の xbrl_cache のキャッシュに failed.csv も入ることを確かめる。
+- [x] R2：公開されていない XBRL を毎回取りに行かないようにする。取得に失敗したもの（404）を data/xbrl_cache/failed.csv に日付付きで記録し、30 日以内のものは取りに行かずに「skipped (known missing)」と数えて表示する。30 日を過ぎたら取りに行き直す。偽の取得の仕組みでテストする（SEC には触らない）。nightly の xbrl_cache のキャッシュに failed.csv も入ることを確かめる。
+  - src/xbrl.rs に FailedCache（data/xbrl_cache/failed.csv、列: cik, accn, date）を追加。
+    Fetcher::fetch は index.json／実体ファイルどちらかで 404 を受けたら FetchOutcome::NotPublished
+    として返す（instance document 自体が無い NoInstanceDoc とは別の種類として区別）。xbrl::load は
+    キャッシュの有無チェックの直後・Fetcher を呼ぶ前に FailedCache を見て、30日以内に記録済みなら
+    Fetcher に触れずに Loaded::SkippedKnownMissing を返す。30日を過ぎれば通常どおり取得を試み、
+    成功すれば記録を消す。main.rs の ingest 出力は
+    `xbrl: N from SEC, M from cache, J skipped (known missing), K failed` に変更。
+    ユニットテスト8本を追加（本物の SEC には一切触らない）：ローカル TCP サーバーで 404 を
+    模した fetch_reports_404_as_not_published_not_an_error／load_records_a_404_into_the_failed_cache、
+    「記録済みなら Fetcher を渡さなくてもスキップされる」ことで skip が実際に network を
+    経由していないと構造的に示す load_skips_a_known_missing_filing_without_a_fetcher、30日の
+    境目（29日・30日）を確かめる load_retries_a_known_missing_filing_after_30_days、CSV の
+    save/load の往復・何も変わっていなければディレクトリも作らないこと・取得成功後に記録が
+    消えること。cargo test 138 passed、loop.sh exit 0、check_protected.sh exit 0、actionlint
+    （nightly.yml のコメントに failed.csv も同じキャッシュに乗る旨を追記しただけ）exit 0 を確認。
+    data/xbrl_cache は nightly.yml で path 単位（ディレクトリごと）でキャッシュしているため、
+    failed.csv もワークフローの変更なしに同じキャッシュに自動的に乗る。README に節を追加。
 - [ ] R3：銀行の売上を出す。まず RevenuesNetOfInterestExpense（報告ベースの純収益）のタグを使い、無ければ「純利息収益 + 非利息収益」（InterestIncomeExpenseNet + NoninterestIncome）で出す。BDC（投資会社）は GrossInvestmentIncomeOperating を使う。どの方法で出したかを記録する（あとで数えられるように）。loop.sh で JPM の正解3行が通ること。
 - [ ] R4 ⏸人の確認待ち：R3 で売上が新しく出るようになった会社の数を、方法ごとに数える仕組みを用意し、「人が全社の取り込みを回し直してください」と言って止まる。人が回したあと、方法ごとの会社数と、それぞれ5社ずつの例（会社名と金額）を報告する。
