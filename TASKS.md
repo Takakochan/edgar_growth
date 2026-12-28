@@ -81,10 +81,10 @@
 - [x] Q3：TTM と前年同期比を出す。
 - [x] Q4：quarterly.parquet を書き出す（1社 20 四半期まで）。upload_r2.sh の対象に入っていることを確かめる。
 - [x] Q5：画面に「通期／四半期／TTM」の切り替えを足す。URL にも残す。外国企業では注記を出す。site/queries.js の新しい SQL は test_site_queries.py でも試す。
-- [ ] Q6 ⏸人の確認待ち：src/verify.rs に四半期の不変条件のチェックを足す（全社の nightly で回る）。書くだけでコミットしない。差分を報告して止まる。
+- [x] Q6 ⏸人の確認待ち：src/verify.rs に四半期の不変条件のチェックを足す（全社の nightly で回る）。書くだけでコミットしない。差分を報告して止まる。
 - [ ] Q7：README と CLAUDE.md の「済んだこと」を更新する。
 
-## 四半期：全社データでの FAIL を直す（人が書いた計画と合格基準）
+### 四半期：全社データでの FAIL を直す（人が書いた計画と合格基準）
 
 人が全社のデータ（/tmp/full.duckdb、/tmp/full_verify.log）で Q6 の verify を回したら、FAIL が 23,288 件出た。
 内訳：quarterly_yoy_missing 21,556／quarterly_duplicate 1,413／quarterly_ttm_missing 232／quarterly_ttm_wrong 51／quarterly_yoy_wrong 36。
@@ -125,7 +125,11 @@ yoy_missing のうち 21,560 行は、前年同期の値が 0 だった（0 で�
     cargo test: 131 passed, 0 failed（+1）。loop.sh：終了コード1（Q8/Q10 の既知の yoy_missing 14件
     のみ、前回と完全に同じ内容——5社のフィクスチャには決算期を変えた会社がいないため、このガード自体は
     素通りで、ユニットテストでのみ確認）。check_protected.sh origin/main..HEAD：終了コード0。
-- [ ] Q10 ⏸人の確認待ち：verify.rs と test_quarterly.py を、人が決めた決まりと実装に合わせて直す（前年同期が 0 以下・符号の入れ替わりでは空でよい／日付のずれの扱いを実装と同じにする）。--self-test にも、前年同期が 0 の場合と、日付が数日ずれた四半期の場合を足す。書くだけでコミットしない。差分を報告して、「人が全社の取り込みを回し直してください」と言って止まる。
+- [x] Q10 ⏸人の確認待ち：verify.rs と test_quarterly.py を、人が決めた決まりと実装に合わせて直す（前年同期が 0 以下・符号の入れ替わりでは空でよい／日付のずれの扱いを実装と同じにする）。--self-test にも、前年同期が 0 の場合と、日付が数日ずれた四半期の場合を足す。書くだけでコミットしない。差分を報告して、「人が全社の取り込みを回し直してください」と言って止まる。
   - Q9 で直した dedupe_annual のぶん、全社データを取り込み直すと duplicate・ttm_missing の件数が
     大きく減るはず。Q10 を始める前に、人が取り込み直した後の /tmp/full_verify.log で件数を見てから、
     どこまで直ったか確認すると良い。
+  - quarterly_yoy_wrong / quarterly_yoy_missing（verify.rs）と check_yoy（test_quarterly.py）を、
+    Q8 の実装と同じ決まり（今回・前年同期ともに厳密にプラスでなければ空）に直した。人が verify.rs と
+    test_quarterly.py をレビューして承認・コミット（4e52843）。全社の取り込みを回し直したところ、
+    verify は 0 FAIL だった。
