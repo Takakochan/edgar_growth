@@ -9,6 +9,11 @@
     "ticker": "MSFT",
     "title": "MICROSOFT CORP"
   },
+  "9": {
+    "cik_str": 104169,
+    "ticker": "WMT-PA",
+    "title": "Walmart Inc."
+  },
   "10": {
     "cik_str": 104169,
     "ticker": "WMT",
