@@ -79,6 +79,6 @@
 - [x] Q2：Q4 を通期から引き算で出す。総資産は四半期末の値。Q4 の EPS は NULL。
 - [x] Q3：TTM と前年同期比を出す。
 - [x] Q4：quarterly.parquet を書き出す（1社 20 四半期まで）。upload_r2.sh の対象に入っていることを確かめる。
-- [ ] Q5：画面に「通期／四半期／TTM」の切り替えを足す。URL にも残す。外国企業では注記を出す。site/queries.js の新しい SQL は test_site_queries.py でも試す。
+- [x] Q5：画面に「通期／四半期／TTM」の切り替えを足す。URL にも残す。外国企業では注記を出す。site/queries.js の新しい SQL は test_site_queries.py でも試す。
 - [ ] Q6 ⏸人の確認待ち：src/verify.rs に四半期の不変条件のチェックを足す（全社の nightly で回る）。書くだけでコミットしない。差分を報告して止まる。
 - [ ] Q7：README と CLAUDE.md の「済んだこと」を更新する。

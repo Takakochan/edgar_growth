@@ -81,4 +81,24 @@ export const QUERIES = {
     WHERE metric = '{metric}' AND cik IN ({ciks})
     ORDER BY cik, period_end
   `,
+
+  // Each selected company's most recent quarterly row per metric (TASKS.md Q5's quarterly/TTM
+  // table). A company with no rows at all here (a 20-F filer — see src/quarterly.rs) simply
+  // contributes none; app.js tells those companies apart from ones that merely lack *this*
+  // metric by checking whether they have any row in this result, for any metric.
+  quarterlyLatest: `
+    SELECT q.cik, q.metric, q.period_end, q.fiscal_quarter, q.value, q.unit, q.yoy, q.ttm
+    FROM quarterly q
+    WHERE q.cik IN ({ciks})
+      AND q.period_end = (SELECT max(period_end) FROM quarterly WHERE cik = q.cik AND metric = q.metric)
+  `,
+
+  // The full quarterly series for one metric, across the selected companies (TASKS.md Q5's
+  // quarterly/TTM chart) — up to the 20 quarters src/quarterly.rs already kept per company.
+  quarterlySeries: `
+    SELECT cik, period_end, fiscal_quarter, value, unit, yoy, ttm
+    FROM quarterly
+    WHERE metric = '{metric}' AND cik IN ({ciks})
+    ORDER BY cik, period_end
+  `,
 };

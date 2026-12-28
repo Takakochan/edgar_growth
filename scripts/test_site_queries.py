@@ -20,6 +20,7 @@ QUERY_PATTERN = re.compile(r"(\w+):\s*`([\s\S]*?)`")
 AAPL_CIK = 320193
 MSFT_CIK = 789019
 JPM_CIK = 19617
+TSM_CIK = 1046179  # a 20-F filer — src/quarterly.rs gives it zero quarterly rows
 
 
 def load_queries(path: Path) -> dict[str, str]:
@@ -35,14 +36,14 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     queries = load_queries(repo_root / "site" / "queries.js")
 
-    expected_keys = {"search", "company", "peers", "metricsTable", "series", "byTickers"}
+    expected_keys = {"search", "company", "peers", "metricsTable", "series", "byTickers", "quarterlyLatest", "quarterlySeries"}
     missing = expected_keys - queries.keys()
     if missing:
         print(f"FAIL: site/queries.js is missing quer{'y' if len(missing) == 1 else 'ies'}: {sorted(missing)}", file=sys.stderr)
         return 1
 
     con = duckdb.connect()
-    for name in ("companies", "tickers", "growth", "summary", "peers"):
+    for name in ("companies", "tickers", "growth", "summary", "peers", "quarterly"):
         p = export_dir / f"{name}.parquet"
         if not p.exists():
             print(f"FAIL: missing {p} — did ingest run with --export?", file=sys.stderr)
@@ -59,6 +60,8 @@ def main() -> int:
         ("metricsTable", queries["metricsTable"].replace("{ciks}", f"{AAPL_CIK},{MSFT_CIK}"), True),
         ("series", queries["series"].replace("{metric}", "revenue").replace("{ciks}", f"{AAPL_CIK},{MSFT_CIK}"), True),
         ("byTickers", queries["byTickers"].replace("{tickers}", "'AAPL','MSFT'"), True),
+        ("quarterlyLatest", queries["quarterlyLatest"].replace("{ciks}", f"{AAPL_CIK},{MSFT_CIK}"), True),
+        ("quarterlySeries", queries["quarterlySeries"].replace("{metric}", "revenue").replace("{ciks}", f"{AAPL_CIK},{MSFT_CIK}"), True),
     ]
 
     failed = 0
@@ -110,6 +113,15 @@ def main() -> int:
         failed += 1
     else:
         print("ok    by_tickers_skips_unknown: AAPL/MSFT found, NOPE silently absent")
+
+    # A 20-F filer (TSM) must have zero quarterly rows at all — this is how app.js tells "this
+    # company has no quarterly data" apart from "this company just lacks this one metric".
+    tsm_rows = con.execute(queries["quarterlyLatest"].replace("{ciks}", str(TSM_CIK))).fetchall()
+    if tsm_rows:
+        print(f"FAIL  quarterly_excludes_20f_filer: expected 0 rows for TSM (cik {TSM_CIK}), got {len(tsm_rows)}", file=sys.stderr)
+        failed += 1
+    else:
+        print(f"ok    quarterly_excludes_20f_filer: TSM (cik {TSM_CIK}) has 0 quarterly rows")
 
     if failed:
         print(f"site queries: {failed} failed", file=sys.stderr)

@@ -27,7 +27,7 @@ async function loadDatabase() {
   await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
 
   const conn = await db.connect();
-  for (const name of ["companies", "tickers", "growth", "summary", "peers"]) {
+  for (const name of ["companies", "tickers", "growth", "summary", "peers", "quarterly"]) {
     const url = new URL(`data/${name}.parquet`, document.baseURI).toString();
     const buf = await (await fetch(url)).arrayBuffer();
     await db.registerFileBuffer(`${name}.parquet`, new Uint8Array(buf));
@@ -93,6 +93,10 @@ let selected = [];
 let peerInfo = new Map();
 let currentMetric = "revenue";
 let chartMode = "indexed"; // "indexed" | "yoy"
+/** "annual" | "quarterly" | "ttm" — TASKS.md Q5. Persisted in the URL (?p=), unlike the metric
+ * and chart-mode choices, which are deliberately not: those stay put across a reload or a
+ * shared link the same way they already stay put across a comparison change. */
+let periodMode = "annual";
 let chart = null;
 
 const el = (id) => document.getElementById(id);
@@ -203,14 +207,37 @@ function updateUrl(push) {
   const tickers = currentTickers();
   if (tickers.length > 0) url.searchParams.set("t", tickers.join(","));
   else url.searchParams.delete("t");
+  if (periodMode === "annual") url.searchParams.delete("p");
+  else url.searchParams.set("p", periodMode);
   if (push) history.pushState({}, "", url);
   else history.replaceState({}, "", url);
+}
+
+/// Applies `?p=` from the current URL (defaulting to "annual" for anything else, including a
+/// missing or unrecognized value) — just the state and button classes, no fetch/render, so the
+/// caller controls exactly when `refresh()` runs.
+function applyPeriodModeFromUrl() {
+  const p = new URL(location.href).searchParams.get("p");
+  periodMode = p === "quarterly" || p === "ttm" ? p : "annual";
+  el("period-annual").classList.toggle("active", periodMode === "annual");
+  el("period-quarterly").classList.toggle("active", periodMode === "quarterly");
+  el("period-ttm").classList.toggle("active", periodMode === "ttm");
+}
+
+function setPeriodMode(mode) {
+  periodMode = mode;
+  el("period-annual").classList.toggle("active", mode === "annual");
+  el("period-quarterly").classList.toggle("active", mode === "quarterly");
+  el("period-ttm").classList.toggle("active", mode === "ttm");
+  updateUrl(true);
+  refresh();
 }
 
 /// Reads `?t=...` from the current URL and makes it the comparison. An unknown ticker (not the
 /// representative ticker of any company we hold) is skipped and reported via `showNotice`, never
 /// thrown — a shared link that's gone half-stale should still show whatever still resolves.
 async function restoreFromUrl() {
+  applyPeriodModeFromUrl();
   const raw = new URL(location.href).searchParams.get("t") ?? "";
   const wanted = raw
     .split(",")
@@ -287,11 +314,10 @@ const fmtPct = (v) => (v === null || v === undefined ? "—" : `${v >= 0 ? "+" :
 async function renderTable() {
   const tableEl = el("metrics-table");
   tableEl.innerHTML = "";
+  el("period-notice").textContent = "";
   if (selected.length === 0) return;
 
   const ciks = selected.map((c) => assertPlainInt(c.cik, "cik"));
-  const rows = rowsOf(await conn.query(fill(QUERIES.metricsTable, { ciks: ciks.join(",") })));
-  const byCikMetric = new Map(rows.map((r) => [`${r.cik}|${r.metric}`, r]));
 
   const thead = document.createElement("thead");
   const headRow = document.createElement("tr");
@@ -300,56 +326,111 @@ async function renderTable() {
   tableEl.appendChild(thead);
 
   const tbody = document.createElement("tbody");
-  for (const metric of METRICS) {
-    const tr = document.createElement("tr");
-    let html = `<th scope="row">${METRIC_LABELS[metric]}</th>`;
-    for (const c of selected) {
-      const r = byCikMetric.get(`${c.cik}|${metric}`);
-      if (!r || r.latest_value === null || r.latest_value === undefined) {
-        html += `<td class="no-data">No data</td>`;
-        continue;
+  if (periodMode === "annual") {
+    const rows = rowsOf(await conn.query(fill(QUERIES.metricsTable, { ciks: ciks.join(",") })));
+    const byCikMetric = new Map(rows.map((r) => [`${r.cik}|${r.metric}`, r]));
+    for (const metric of METRICS) {
+      const tr = document.createElement("tr");
+      let html = `<th scope="row">${METRIC_LABELS[metric]}</th>`;
+      for (const c of selected) {
+        const r = byCikMetric.get(`${c.cik}|${metric}`);
+        if (!r || r.latest_value === null || r.latest_value === undefined) {
+          html += `<td class="no-data">No data</td>`;
+          continue;
+        }
+        html += `<td>
+          <div class="cell-value">${fmtValue.format(r.latest_value)} ${r.unit || ""}</div>
+          <div class="cell-detail">${toDateStr(r.latest_end)}</div>
+          <div class="cell-detail">YoY ${fmtPct(r.yoy)}</div>
+          <div class="cell-detail">5y CAGR ${fmtPct(r.cagr_5y)}</div>
+        </td>`;
       }
-      html += `<td>
-        <div class="cell-value">${fmtValue.format(r.latest_value)} ${r.unit || ""}</div>
-        <div class="cell-detail">${toDateStr(r.latest_end)}</div>
-        <div class="cell-detail">YoY ${fmtPct(r.yoy)}</div>
-        <div class="cell-detail">5y CAGR ${fmtPct(r.cagr_5y)}</div>
-      </td>`;
+      tr.innerHTML = html;
+      tbody.appendChild(tr);
     }
-    tr.innerHTML = html;
-    tbody.appendChild(tr);
+  } else {
+    // "quarterly" | "ttm" (TASKS.md Q5): each cell shows the company's latest quarter (its own
+    // value, or — in TTM mode — its trailing-twelve-month sum; eps_diluted never has a TTM, by
+    // design, so it reads "No data" there). A company with zero rows at all here — not just for
+    // one metric — is a 20-F filer (src/quarterly.rs never gives one quarterly rows), so it gets
+    // a plain-language notice instead of a wall of "No data" cells.
+    const rows = rowsOf(await conn.query(fill(QUERIES.quarterlyLatest, { ciks: ciks.join(",") })));
+    const byCikMetric = new Map(rows.map((r) => [`${r.cik}|${r.metric}`, r]));
+    const ciksWithData = new Set(rows.map((r) => r.cik));
+    const noQuarterly = selected.filter((c) => !ciksWithData.has(c.cik));
+    if (noQuarterly.length > 0) {
+      el("period-notice").textContent =
+        `No quarterly data for ${noQuarterly.map((c) => c.ticker || c.name).join(", ")} ` +
+        `(likely a foreign filer that files an annual 20-F report instead of a 10-Q).`;
+    }
+    for (const metric of METRICS) {
+      const tr = document.createElement("tr");
+      let html = `<th scope="row">${METRIC_LABELS[metric]}</th>`;
+      for (const c of selected) {
+        const r = byCikMetric.get(`${c.cik}|${metric}`);
+        const value = r ? (periodMode === "ttm" ? r.ttm : r.value) : null;
+        if (!r || value === null || value === undefined) {
+          html += `<td class="no-data">No data</td>`;
+          continue;
+        }
+        html += `<td>
+          <div class="cell-value">${fmtValue.format(value)} ${r.unit || ""}</div>
+          <div class="cell-detail">Q${r.fiscal_quarter} · ${toDateStr(r.period_end)}</div>
+          <div class="cell-detail">YoY ${fmtPct(r.yoy)}</div>
+        </td>`;
+      }
+      tr.innerHTML = html;
+      tbody.appendChild(tr);
+    }
   }
   tableEl.appendChild(tbody);
 }
 
-/// Builds the indexed-to-100 series: finds the first year every selected company has data for
-/// (falling back, if no single year is common to all, to each company's own first year — noted
-/// in the caption) and scales each company's values to that base = 100.
-function buildIndexedSeries(rowsByCik) {
-  const yearsByCik = new Map();
-  for (const [cik, rows] of rowsByCik) {
-    yearsByCik.set(cik, new Set(rows.map((r) => toYear(r.period_end))));
-  }
-  let commonYears = null;
-  for (const years of yearsByCik.values()) {
-    commonYears = commonYears === null ? years : new Set([...commonYears].filter((y) => years.has(y)));
-  }
-  const hasCommon = commonYears && commonYears.size > 0;
+/// A calendar-quarter bucket (year*4 + 0-indexed quarter) for a period_end — unlike the exact
+/// date, this lines two companies' Q3s up even when their fiscal quarters end a few days or
+/// weeks apart, the same way `toYear` already does for annual data. Spaced by exactly 1 between
+/// consecutive quarters, matching `toYear`'s spacing — so the same offset-based bar-grouping
+/// math in renderChart's "yoy" branch works unchanged for both.
+function calQuarterKey(periodEnd) {
+  const dt = new Date(toDateStr(periodEnd));
+  return dt.getUTCFullYear() * 4 + Math.floor(dt.getUTCMonth() / 3);
+}
+function quarterLabel(key) {
+  const y = Math.floor(key / 4);
+  return `${y} Q${key - y * 4 + 1}`;
+}
 
-  const series = new Map(); // cik -> [{year, indexed}]
+/// Builds the indexed-to-100 series: finds the first period (by `keyOf`) every selected company
+/// has data for (falling back, if none is common to all, to each company's own first period —
+/// noted in the caption) and scales each company's values (by `valueOf`) to that base = 100.
+/// Shared by annual (`keyOf` = year, `valueOf` = value) and quarterly/TTM (`keyOf` = calendar
+/// quarter, `valueOf` = value or ttm) charts — see renderChart.
+function buildIndexedSeries(rowsByCik, keyOf, valueOf) {
+  const keysByCik = new Map();
+  for (const [cik, rows] of rowsByCik) {
+    keysByCik.set(cik, new Set(rows.map(keyOf)));
+  }
+  let commonKeys = null;
+  for (const keys of keysByCik.values()) {
+    commonKeys = commonKeys === null ? keys : new Set([...commonKeys].filter((k) => keys.has(k)));
+  }
+  const hasCommon = commonKeys && commonKeys.size > 0;
+
+  const series = new Map(); // cik -> [{key, indexed}]
   let caption = "";
   for (const [cik, rows] of rowsByCik) {
     if (rows.length === 0) continue;
-    const baseYear = hasCommon ? Math.min(...commonYears) : toYear(rows[0].period_end);
-    const base = rows.find((r) => toYear(r.period_end) === baseYear) ?? rows[0];
-    if (!base || !(base.value > 0)) continue;
+    const baseKey = hasCommon ? Math.min(...commonKeys) : keyOf(rows[0]);
+    const base = rows.find((r) => keyOf(r) === baseKey) ?? rows[0];
+    const baseValue = valueOf(base);
+    if (!base || !(baseValue > 0)) continue;
     series.set(
       cik,
-      rows.map((r) => ({ year: toYear(r.period_end), indexed: (r.value / base.value) * 100 })),
+      rows.map((r) => ({ key: keyOf(r), indexed: (valueOf(r) / baseValue) * 100 })),
     );
   }
   if (!hasCommon) {
-    caption = "No single year is common to every selected company — each company is indexed to its own first available year instead.";
+    caption = "No single period is common to every selected company — each company is indexed to its own first available period instead.";
   }
   return { series, caption };
 }
@@ -361,29 +442,41 @@ async function renderChart() {
   captionEl.textContent = "";
   if (selected.length === 0) return;
 
+  const isAnnual = periodMode === "annual";
   const ciks = selected.map((c) => assertPlainInt(c.cik, "cik"));
-  const rows = rowsOf(await conn.query(fill(QUERIES.series, { metric: currentMetric, ciks: ciks.join(",") })));
-  const rowsByCik = new Map(selected.map((c) => [c.cik, rows.filter((r) => r.cik === c.cik)]));
+  const query = isAnnual ? QUERIES.series : QUERIES.quarterlySeries;
+  const rows = rowsOf(await conn.query(fill(query, { metric: currentMetric, ciks: ciks.join(",") })));
+  // "yoy" is read the same way in all three period modes (src/quarterly.rs's own yoy column is
+  // the quarter's own year-over-year change, not a TTM-of-TTM); only the plotted *value* differs
+  // in TTM mode (the trailing-twelve-month sum instead of the quarter's own value).
+  const valueOf = periodMode === "ttm" ? (r) => r.ttm : (r) => r.value;
+  const keyOf = isAnnual ? (r) => toYear(r.period_end) : (r) => calQuarterKey(r.period_end);
+  const labelOf = isAnnual ? (k) => String(k) : quarterLabel;
+  const rowsByCik = new Map(
+    selected.map((c) => [c.cik, rows.filter((r) => r.cik === c.cik && valueOf(r) !== null && valueOf(r) !== undefined)]),
+  );
 
   let uplotData, uplotSeries, title, axisSplits;
   if (chartMode === "yoy") {
-    const years = [...new Set(rows.map((r) => toYear(r.period_end)))].sort((a, b) => a - b);
+    const periods = [...new Set(rows.filter((r) => r.yoy !== null && r.yoy !== undefined).map(keyOf))].sort((a, b) => a - b);
     const n = selected.length;
     // uPlot's bars plugin draws every series at the same x position with no built-in side-by-
-    // side grouping, so plain per-year x values would stack one company's bars on top of
-    // another's. Instead, give each company its own small x-offset within each year (symmetric
-    // around the year itself, so the group as a whole is still centered on it) — every x
-    // position in the combined axis below then belongs to exactly one company's bar.
+    // side grouping, so plain per-period x values would stack one company's bars on top of
+    // another's. Instead, give each company its own small x-offset within each period (symmetric
+    // around the period itself, so the group as a whole is still centered on it) — every x
+    // position in the combined axis below then belongs to exactly one company's bar. `keyOf`
+    // spaces consecutive periods by exactly 1 in both annual and quarterly/TTM mode, so this
+    // offset math doesn't need to change between them.
     const slot = 1 / (n + 1);
     const offset = (i) => (i - (n - 1) / 2) * slot;
-    const xs = [...new Set(years.flatMap((y) => selected.map((_, i) => y + offset(i))))].sort((a, b) => a - b);
+    const xs = [...new Set(periods.flatMap((p) => selected.map((_, i) => p + offset(i))))].sort((a, b) => a - b);
     const ys = selected.map((c, i) => {
-      const byYear = new Map(rowsByCik.get(c.cik).map((r) => [toYear(r.period_end), r.yoy]));
-      const ownXs = new Map(years.filter((y) => byYear.has(y)).map((y) => [y + offset(i), byYear.get(y) * 100]));
+      const byPeriod = new Map(rowsByCik.get(c.cik).filter((r) => r.yoy !== null && r.yoy !== undefined).map((r) => [keyOf(r), r.yoy]));
+      const ownXs = new Map(periods.filter((p) => byPeriod.has(p)).map((p) => [p + offset(i), byPeriod.get(p) * 100]));
       return xs.map((x) => (ownXs.has(x) ? ownXs.get(x) : null));
     });
     uplotData = [xs, ...ys];
-    axisSplits = years; // label only at each group's center (the plain year), not every bar
+    axisSplits = periods; // label only at each group's center (the plain period), not every bar
     const barPaths = uPlot.paths.bars({ size: [0.85, 100] });
     uplotSeries = [
       {},
@@ -391,17 +484,18 @@ async function renderChart() {
     ];
     title = `${METRIC_LABELS[currentMetric]} — year-over-year change (%)`;
   } else {
-    const { series, caption } = buildIndexedSeries(rowsByCik);
+    const { series, caption } = buildIndexedSeries(rowsByCik, keyOf, valueOf);
     captionEl.textContent = caption;
-    const years = [...new Set([...series.values()].flatMap((pts) => pts.map((p) => p.year)))].sort((a, b) => a - b);
+    const periods = [...new Set([...series.values()].flatMap((pts) => pts.map((p) => p.key)))].sort((a, b) => a - b);
     const ys = selected.map((c) => {
-      const byYear = new Map((series.get(c.cik) ?? []).map((p) => [p.year, p.indexed]));
-      return years.map((y) => (byYear.has(y) ? byYear.get(y) : null));
+      const byPeriod = new Map((series.get(c.cik) ?? []).map((p) => [p.key, p.indexed]));
+      return periods.map((p) => (byPeriod.has(p) ? byPeriod.get(p) : null));
     });
-    uplotData = [years, ...ys];
+    uplotData = [periods, ...ys];
     uplotSeries = [{}, ...selected.map((c, i) => ({ label: c.ticker || c.name, stroke: palette(i), width: 2 }))];
-    title = `${METRIC_LABELS[currentMetric]} — indexed to 100 at first common year`;
-    axisSplits = years;
+    const baseLabel = isAnnual ? "first common year" : "first common quarter";
+    title = `${METRIC_LABELS[currentMetric]}${periodMode === "ttm" ? " (TTM)" : ""} — indexed to 100 at ${baseLabel}`;
+    axisSplits = periods;
   }
 
   if (chart) chart.destroy();
@@ -413,7 +507,7 @@ async function renderChart() {
       title,
       series: uplotSeries,
       scales: { x: { time: false } },
-      axes: [{ values: (_u, splits) => splits.map((y) => String(y)), splits: () => axisSplits }, {}],
+      axes: [{ values: (_u, splits) => splits.map(labelOf), splits: () => axisSplits }, {}],
     },
     uplotData,
     chartEl,
@@ -500,6 +594,10 @@ async function main() {
 
   el("mode-indexed").addEventListener("click", () => setChartMode("indexed"));
   el("mode-yoy").addEventListener("click", () => setChartMode("yoy"));
+
+  el("period-annual").addEventListener("click", () => setPeriodMode("annual"));
+  el("period-quarterly").addEventListener("click", () => setPeriodMode("quarterly"));
+  el("period-ttm").addEventListener("click", () => setPeriodMode("ttm"));
 }
 
 function setChartMode(mode) {

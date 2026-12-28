@@ -67,6 +67,8 @@ header h1 { margin-bottom: 0.25rem; font-size: 1.5rem; }
 
 .selection-section { margin-bottom: 1.5rem; }
 
+.period-section { margin-bottom: 1.5rem; display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+
 .industry-label {
   color: var(--text-muted);
   font-size: 0.9rem;
