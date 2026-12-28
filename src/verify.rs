@@ -257,6 +257,134 @@ pub fn run(conn: &Connection, expected_path: &Path, allow_path: &Path) -> Result
                  OR NOT EXISTS (SELECT 1 FROM companies c WHERE c.cik = w.cik AND c.primary_ticker IS NOT NULL)
                )",
         ),
+        // ---- Quarterly invariants (TASKS.md Q6): the same structural checks
+        // scripts/test_quarterly.py already enforces against the dev loop's 5-company fixture
+        // (and that file, human-approved, is never changed here), but run here against the
+        // *entire* `quarterly` table — every company the nightly build ingested, not just the
+        // tickers in tests/expected.csv — so these don't join `scope` the way the checks above
+        // do. Reports a company's primary_ticker when it has one, else its bare cik (most
+        // companies with quarterly rows are listed, but this must never crash on one that isn't).
+        (
+            "quarterly_length", true,
+            "SELECT COALESCE(c.primary_ticker, CAST(q.cik AS VARCHAR)), q.metric, CAST(q.period_end AS VARCHAR),
+                    printf('quarter length %d days (period_start=%s)',
+                           date_diff('day', q.period_start, q.period_end), CAST(q.period_start AS VARCHAR))
+             FROM quarterly q LEFT JOIN companies c ON c.cik = q.cik
+             WHERE date_diff('day', q.period_start, q.period_end) NOT BETWEEN 80 AND 100",
+        ),
+        (
+            "quarterly_duplicate", true,
+            "SELECT COALESCE(c.primary_ticker, CAST(q.cik AS VARCHAR)), q.metric, CAST(q.period_end AS VARCHAR), printf('%d rows', count(*))
+             FROM quarterly q LEFT JOIN companies c ON c.cik = q.cik
+             GROUP BY q.cik, q.metric, q.period_end, c.primary_ticker
+             HAVING count(*) > 1",
+        ),
+        (
+            // TTM, when present, must be exactly the sum of the 4 most recent consecutive
+            // quarters (itself + the 3 immediately before it, 230-310 days back) — never for eps
+            // (checked separately below, by `quarterly_eps_ttm`).
+            "quarterly_ttm_wrong", true,
+            "WITH w AS (
+                 SELECT cik, metric, period_end, value, ttm,
+                        LAG(value, 1) OVER win AS v1, LAG(value, 2) OVER win AS v2, LAG(value, 3) OVER win AS v3,
+                        LAG(period_end, 3) OVER win AS end_3_back
+                 FROM quarterly WHERE metric <> 'eps'
+                 WINDOW win AS (PARTITION BY cik, metric ORDER BY period_end)
+             )
+             SELECT COALESCE(c.primary_ticker, CAST(w.cik AS VARCHAR)), w.metric, CAST(w.period_end AS VARCHAR),
+                    CASE WHEN w.v1 IS NULL OR w.v2 IS NULL OR w.v3 IS NULL OR w.end_3_back IS NULL
+                              OR date_diff('day', w.end_3_back, w.period_end) NOT BETWEEN 230 AND 310
+                         THEN 'ttm set but 4 consecutive quarters are not all present'
+                         ELSE printf('ttm=%.4g != sum=%.4g', w.ttm, w.value + w.v1 + w.v2 + w.v3)
+                    END
+             FROM w LEFT JOIN companies c ON c.cik = w.cik
+             WHERE w.ttm IS NOT NULL
+               AND (
+                 w.v1 IS NULL OR w.v2 IS NULL OR w.v3 IS NULL OR w.end_3_back IS NULL
+                 OR date_diff('day', w.end_3_back, w.period_end) NOT BETWEEN 230 AND 310
+                 OR abs(w.ttm - (w.value + w.v1 + w.v2 + w.v3)) > greatest(1e-6 * abs(w.value + w.v1 + w.v2 + w.v3), 1e-6)
+               )",
+        ),
+        (
+            "quarterly_ttm_missing", true,
+            "WITH w AS (
+                 SELECT cik, metric, period_end, ttm,
+                        LAG(value, 1) OVER win AS v1, LAG(value, 2) OVER win AS v2, LAG(value, 3) OVER win AS v3,
+                        LAG(period_end, 3) OVER win AS end_3_back
+                 FROM quarterly WHERE metric <> 'eps'
+                 WINDOW win AS (PARTITION BY cik, metric ORDER BY period_end)
+             )
+             SELECT COALESCE(c.primary_ticker, CAST(w.cik AS VARCHAR)), w.metric, CAST(w.period_end AS VARCHAR),
+                    'ttm is NULL despite 4 consecutive quarters being available'
+             FROM w LEFT JOIN companies c ON c.cik = w.cik
+             WHERE w.ttm IS NULL
+               AND w.v1 IS NOT NULL AND w.v2 IS NOT NULL AND w.v3 IS NOT NULL AND w.end_3_back IS NOT NULL
+               AND date_diff('day', w.end_3_back, w.period_end) BETWEEN 230 AND 310",
+        ),
+        (
+            // eps_diluted never gets a TTM (TASKS.md human decision: "TTM の EPS も出さない").
+            "quarterly_eps_ttm", true,
+            "SELECT COALESCE(c.primary_ticker, CAST(q.cik AS VARCHAR)), q.metric, CAST(q.period_end AS VARCHAR),
+                    printf('ttm=%.4g for eps, should always be NULL', q.ttm)
+             FROM quarterly q LEFT JOIN companies c ON c.cik = q.cik
+             WHERE q.metric = 'eps' AND q.ttm IS NOT NULL",
+        ),
+        (
+            // Q4 eps is never derived (TASKS.md human decision: "Q4 の EPS は空欄").
+            "quarterly_q4_eps", true,
+            "SELECT COALESCE(c.primary_ticker, CAST(q.cik AS VARCHAR)), q.metric, CAST(q.period_end AS VARCHAR),
+                    printf('Q4 eps value=%.4g, should always be NULL', q.value)
+             FROM quarterly q LEFT JOIN companies c ON c.cik = q.cik
+             WHERE q.metric = 'eps' AND q.fiscal_quarter = 4 AND q.value IS NOT NULL",
+        ),
+        (
+            // yoy must be set exactly when a quarter 350-380 days earlier has a *strictly
+            // positive* value AND this quarter's own value is also strictly positive — the same
+            // rule the annual `growth` view uses (TASKS.md Q8/Q10: a zero, negative, or
+            // sign-flipped comparison isn't a meaningful percentage, so it's left NULL rather
+            // than computed). COALESCE(..., false) matters here: without it, a NULL prior_value
+            // makes `prior_value > 0` evaluate to NULL, and `NOT (... AND ...)` on a NULL stays
+            // NULL rather than becoming true, so the WHERE clause would silently drop exactly
+            // the rows this check exists to catch.
+            "quarterly_yoy_wrong", true,
+            "WITH y AS (
+                 SELECT a.cik, a.metric, a.period_end, a.yoy, a.value,
+                        (SELECT b.value FROM quarterly b
+                         WHERE b.cik = a.cik AND b.metric = a.metric
+                           AND date_diff('day', b.period_end, a.period_end) BETWEEN 350 AND 380
+                         LIMIT 1) AS prior_value
+                 FROM quarterly a
+             )
+             SELECT COALESCE(c.primary_ticker, CAST(y.cik AS VARCHAR)), y.metric, CAST(y.period_end AS VARCHAR),
+                    printf('yoy=%.4g but current (%.4g) and prior (%s) are not both strictly positive',
+                           y.yoy, y.value, COALESCE(CAST(y.prior_value AS VARCHAR), 'NULL'))
+             FROM y LEFT JOIN companies c ON c.cik = y.cik
+             WHERE y.yoy IS NOT NULL
+               AND NOT (COALESCE(y.value > 0, false) AND COALESCE(y.prior_value > 0, false))",
+        ),
+        (
+            "quarterly_yoy_missing", true,
+            "WITH y AS (
+                 SELECT a.cik, a.metric, a.period_end, a.yoy, a.value,
+                        (SELECT b.value FROM quarterly b
+                         WHERE b.cik = a.cik AND b.metric = a.metric
+                           AND date_diff('day', b.period_end, a.period_end) BETWEEN 350 AND 380
+                         LIMIT 1) AS prior_value
+                 FROM quarterly a
+             )
+             SELECT COALESCE(c.primary_ticker, CAST(y.cik AS VARCHAR)), y.metric, CAST(y.period_end AS VARCHAR),
+                    printf('yoy is NULL despite current (%.4g) and a quarter 350-380 days earlier (%.4g) both being strictly positive',
+                           y.value, y.prior_value)
+             FROM y LEFT JOIN companies c ON c.cik = y.cik
+             WHERE y.yoy IS NULL AND COALESCE(y.value > 0, false) AND COALESCE(y.prior_value > 0, false)",
+        ),
+        (
+            "quarterly_max_20", true,
+            "SELECT COALESCE(c.primary_ticker, CAST(q.cik AS VARCHAR)), q.metric, '', printf('%d quarters kept, max is 20', count(*))
+             FROM quarterly q LEFT JOIN companies c ON c.cik = q.cik
+             GROUP BY q.cik, q.metric, c.primary_ticker
+             HAVING count(*) > 20",
+        ),
     ];
 
     for (check, is_fail, sql) in checks {
@@ -434,6 +562,187 @@ mod tests {
         conn.execute_batch(&format!("UPDATE companies SET primary_ticker = 'JPM' WHERE cik = {JPM_CIK};")).unwrap();
         let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
         assert_eq!(fails, 0, "once primary_ticker is set, JPM is findable and the check is quiet");
+
+        drop(conn);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("duckdb.wal"));
+    }
+
+    /// The quarterly invariant checks (TASKS.md Q6) must catch exactly the structural problems
+    /// scripts/test_quarterly.py already enforces against the dev-loop fixture — quarter length
+    /// outside 80-100 days, a duplicate (cik, metric, period_end), more than 20 quarters kept for
+    /// one (cik, metric) — but here across the whole `quarterly` table, not scoped to
+    /// tests/expected.csv's tickers. Three separate ciks keep each bad row from accidentally
+    /// tripping a check it isn't testing (e.g. unrelated dates close enough to also look like a
+    /// TTM/YoY match).
+    #[test]
+    fn quarterly_structural_checks_catch_bad_rows() {
+        let db_path = std::env::temp_dir().join(format!("edgar_verify_qstruct_test_{}.duckdb", std::process::id()));
+        let conn = db::create(&db_path).unwrap();
+        db::finalize(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE peers (cik BIGINT, peer_cik BIGINT, rank INTEGER, level VARCHAR, sic_used VARCHAR);
+             INSERT INTO companies VALUES (10, 'Bad length Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+             INSERT INTO companies VALUES (11, 'Dup Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+             INSERT INTO companies VALUES (12, 'Max20 Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+
+             -- quarterly_length: 121-day span, well outside 80-100.
+             INSERT INTO quarterly VALUES (10, 'revenue', '2020-01-01', '2020-05-01', 1, 10.0, 'USD', NULL, NULL);
+
+             -- quarterly_duplicate: two rows for the same (cik, metric, period_end).
+             INSERT INTO quarterly VALUES (11, 'revenue', '2020-01-01', '2020-03-31', 1, 10.0, 'USD', NULL, NULL);
+             INSERT INTO quarterly VALUES (11, 'revenue', '2020-01-01', '2020-03-31', 1, 11.0, 'USD', NULL, NULL);",
+        )
+        .unwrap();
+        // quarterly_max_20: 21 rows for one (cik, metric), spaced 2 years apart so no pair of them
+        // is close enough in time to also trip the TTM/YoY checks.
+        let mut max20_sql = String::new();
+        for i in 0..21 {
+            let year = 2000 + i * 2;
+            max20_sql.push_str(&format!(
+                "INSERT INTO quarterly VALUES (12, 'revenue', '{y}-01-01', '{y}-04-01', 1, 10.0, 'USD', NULL, NULL);\n",
+                y = year
+            ));
+        }
+        conn.execute_batch(&max20_sql).unwrap();
+
+        let exp_path = TempFile(std::env::temp_dir().join(format!("edgar_verify_qstruct_exp_{}.csv", std::process::id())));
+        std::fs::write(&exp_path.0, "ticker,metric,period_end,value,rel_tol\n").unwrap();
+        let allow_path =
+            TempFile(std::env::temp_dir().join(format!("edgar_verify_qstruct_allow_{}.csv", std::process::id())));
+        std::fs::write(&allow_path.0, "ticker,check,metric,period_end,reason\n").unwrap();
+
+        let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
+        assert_eq!(fails, 3, "exactly one quarterly_length, one quarterly_duplicate, one quarterly_max_20 FAIL");
+
+        drop(conn);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("duckdb.wal"));
+    }
+
+    /// quarterly_ttm_wrong / quarterly_ttm_missing / quarterly_eps_ttm (TASKS.md Q6) must catch:
+    /// a TTM value present but not equal to the sum of the 4 consecutive quarters behind it; a TTM
+    /// left NULL despite those 4 consecutive quarters all being available; and eps ever getting a
+    /// TTM at all (human decision, CLAUDE.md: "TTM の EPS も出さない"). Three ciks, one scenario
+    /// each.
+    #[test]
+    fn quarterly_ttm_checks_catch_wrong_missing_and_eps() {
+        let db_path = std::env::temp_dir().join(format!("edgar_verify_qttm_test_{}.duckdb", std::process::id()));
+        let conn = db::create(&db_path).unwrap();
+        db::finalize(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE peers (cik BIGINT, peer_cik BIGINT, rank INTEGER, level VARCHAR, sic_used VARCHAR);
+             INSERT INTO companies VALUES (20, 'Wrong TTM Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+             INSERT INTO companies VALUES (21, 'Missing TTM Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+             INSERT INTO companies VALUES (22, 'Eps Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+
+             -- quarterly_ttm_wrong: 4 consecutive quarters present, but the last row's ttm (999)
+             -- is not the correct sum (40).
+             INSERT INTO quarterly VALUES (20, 'revenue', '2019-04-01', '2019-06-30', 2, 10.0, 'USD', NULL, NULL);
+             INSERT INTO quarterly VALUES (20, 'revenue', '2019-07-01', '2019-09-30', 3, 10.0, 'USD', NULL, NULL);
+             INSERT INTO quarterly VALUES (20, 'revenue', '2019-10-01', '2019-12-31', 4, 10.0, 'USD', NULL, NULL);
+             INSERT INTO quarterly VALUES (20, 'revenue', '2020-01-01', '2020-03-31', 1, 10.0, 'USD', NULL, 999.0);
+
+             -- quarterly_ttm_missing: same shape, but ttm is left NULL on the last row despite all
+             -- 4 consecutive quarters being available.
+             INSERT INTO quarterly VALUES (21, 'revenue', '2019-04-01', '2019-06-30', 2, 10.0, 'USD', NULL, NULL);
+             INSERT INTO quarterly VALUES (21, 'revenue', '2019-07-01', '2019-09-30', 3, 10.0, 'USD', NULL, NULL);
+             INSERT INTO quarterly VALUES (21, 'revenue', '2019-10-01', '2019-12-31', 4, 10.0, 'USD', NULL, NULL);
+             INSERT INTO quarterly VALUES (21, 'revenue', '2020-01-01', '2020-03-31', 1, 10.0, 'USD', NULL, NULL);
+
+             -- quarterly_eps_ttm: eps must never have a ttm value at all.
+             INSERT INTO quarterly VALUES (22, 'eps', '2020-01-01', '2020-03-31', 1, 1.5, 'USD/shares', NULL, 5.0);",
+        )
+        .unwrap();
+
+        let exp_path = TempFile(std::env::temp_dir().join(format!("edgar_verify_qttm_exp_{}.csv", std::process::id())));
+        std::fs::write(&exp_path.0, "ticker,metric,period_end,value,rel_tol\n").unwrap();
+        let allow_path = TempFile(std::env::temp_dir().join(format!("edgar_verify_qttm_allow_{}.csv", std::process::id())));
+        std::fs::write(&allow_path.0, "ticker,check,metric,period_end,reason\n").unwrap();
+
+        let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
+        assert_eq!(fails, 3, "exactly one quarterly_ttm_wrong, one quarterly_ttm_missing, one quarterly_eps_ttm FAIL");
+
+        drop(conn);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("duckdb.wal"));
+    }
+
+    /// quarterly_q4_eps (TASKS.md Q6) must catch a Q4 eps row that has a value — Q4 eps is never
+    /// derived (human decision, CLAUDE.md: "Q4 の EPS は空欄").
+    #[test]
+    fn quarterly_q4_eps_check_catches_a_q4_eps_value() {
+        let db_path = std::env::temp_dir().join(format!("edgar_verify_q4eps_test_{}.duckdb", std::process::id()));
+        let conn = db::create(&db_path).unwrap();
+        db::finalize(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE peers (cik BIGINT, peer_cik BIGINT, rank INTEGER, level VARCHAR, sic_used VARCHAR);
+             INSERT INTO companies VALUES (30, 'Q4 Eps Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+             INSERT INTO quarterly VALUES (30, 'eps', '2020-01-01', '2020-03-31', 4, 1.23, 'USD/shares', NULL, NULL);",
+        )
+        .unwrap();
+
+        let exp_path = TempFile(std::env::temp_dir().join(format!("edgar_verify_q4eps_exp_{}.csv", std::process::id())));
+        std::fs::write(&exp_path.0, "ticker,metric,period_end,value,rel_tol\n").unwrap();
+        let allow_path = TempFile(std::env::temp_dir().join(format!("edgar_verify_q4eps_allow_{}.csv", std::process::id())));
+        std::fs::write(&allow_path.0, "ticker,check,metric,period_end,reason\n").unwrap();
+
+        let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
+        assert_eq!(fails, 1, "Q4 eps must never have a value");
+
+        drop(conn);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("duckdb.wal"));
+    }
+
+    /// quarterly_yoy_wrong / quarterly_yoy_missing (TASKS.md Q6, sign rule updated in Q10 to
+    /// match Q8's implementation) must catch: yoy set despite no quarter 350-380 days earlier
+    /// existing at all, yoy left NULL despite one existing with a strictly positive value, and
+    /// — the part this check couldn't see before Q10 — yoy set despite the prior value being
+    /// zero or negative, or despite this quarter's own value being negative (a sign flip),
+    /// even though a matching-date prior row does exist.
+    #[test]
+    fn quarterly_yoy_checks_catch_wrong_and_missing_values() {
+        let db_path = std::env::temp_dir().join(format!("edgar_verify_qyoy_test_{}.duckdb", std::process::id()));
+        let conn = db::create(&db_path).unwrap();
+        db::finalize(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE peers (cik BIGINT, peer_cik BIGINT, rank INTEGER, level VARCHAR, sic_used VARCHAR);
+             INSERT INTO companies VALUES (40, 'Yoy Wrong Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+             INSERT INTO companies VALUES (41, 'Yoy Missing Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+             INSERT INTO companies VALUES (42, 'Yoy Zero Prior Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+             INSERT INTO companies VALUES (43, 'Yoy Sign Flip Co', NULL, NULL, NULL, '1000', 'x', 'Nasdaq', NULL);
+
+             -- quarterly_yoy_wrong: yoy is set despite no quarter 350-380 days earlier existing at all.
+             INSERT INTO quarterly VALUES (40, 'revenue', '2019-10-01', '2020-01-01', 1, 12.0, 'USD', 0.1, NULL);
+
+             -- quarterly_yoy_missing: a quarter exactly 365 days earlier has a (strictly positive)
+             -- value, but yoy is NULL.
+             INSERT INTO quarterly VALUES (41, 'revenue', '2018-10-01', '2019-01-01', 1, 10.0, 'USD', NULL, NULL);
+             INSERT INTO quarterly VALUES (41, 'revenue', '2019-10-01', '2020-01-01', 1, 12.0, 'USD', NULL, NULL);
+
+             -- quarterly_yoy_wrong: a matching-date prior row exists, but its value is exactly
+             -- zero -- not a meaningful percentage base, so yoy must be NULL, not set.
+             INSERT INTO quarterly VALUES (42, 'revenue', '2018-10-01', '2019-01-01', 1, 0.0, 'USD', NULL, NULL);
+             INSERT INTO quarterly VALUES (42, 'revenue', '2019-10-01', '2020-01-01', 1, 12.0, 'USD', 999.0, NULL);
+
+             -- quarterly_yoy_wrong: a matching-date prior row exists and is positive, but this
+             -- quarter's own value is negative (a sign flip) -- also not meaningful, must be NULL.
+             INSERT INTO quarterly VALUES (43, 'revenue', '2018-10-01', '2019-01-01', 1, 10.0, 'USD', NULL, NULL);
+             INSERT INTO quarterly VALUES (43, 'revenue', '2019-10-01', '2020-01-01', 1, -5.0, 'USD', -1.5, NULL);",
+        )
+        .unwrap();
+
+        let exp_path = TempFile(std::env::temp_dir().join(format!("edgar_verify_qyoy_exp_{}.csv", std::process::id())));
+        std::fs::write(&exp_path.0, "ticker,metric,period_end,value,rel_tol\n").unwrap();
+        let allow_path = TempFile(std::env::temp_dir().join(format!("edgar_verify_qyoy_allow_{}.csv", std::process::id())));
+        std::fs::write(&allow_path.0, "ticker,check,metric,period_end,reason\n").unwrap();
+
+        let fails = run(&conn, &exp_path.0, &allow_path.0).unwrap();
+        assert_eq!(
+            fails, 4,
+            "one quarterly_yoy_wrong (no prior at all), one quarterly_yoy_missing, one quarterly_yoy_wrong (zero prior), one quarterly_yoy_wrong (sign flip)"
+        );
 
         drop(conn);
         let _ = std::fs::remove_file(&db_path);

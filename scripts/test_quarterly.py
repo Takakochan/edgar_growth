@@ -209,9 +209,14 @@ def check_ttm(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def check_yoy(con: duckdb.DuckDBPyConnection) -> None:
+    """yoy must be set exactly when both this quarter's own value and a matching quarter
+    350-380 days earlier's value are strictly positive -- the same rule the annual `growth`
+    view uses (TASKS.md Q8/Q10: a zero, negative, or sign-flipped comparison isn't a meaningful
+    percentage, so it's left NULL rather than computed, not merely "present isn't exactly
+    zero" as this check used to read before Q10)."""
     rows = con.execute(
         """
-        SELECT a.cik, a.metric, a.period_end, a.yoy,
+        SELECT a.cik, a.metric, a.period_end, a.yoy, a.value,
                (SELECT b.value FROM quarterly b
                 WHERE b.cik = a.cik AND b.metric = a.metric
                   AND date_diff('day', b.period_end, a.period_end) BETWEEN 350 AND 380
@@ -219,22 +224,26 @@ def check_yoy(con: duckdb.DuckDBPyConnection) -> None:
         FROM quarterly a
         """
     ).fetchall()
-    present_without_prior = [r for r in rows if r[3] is not None and r[4] is None]
-    missing_despite_prior = [r for r in rows if r[3] is None and r[4] is not None]
-    if present_without_prior:
+
+    def valid_comparison(value, prior_value) -> bool:
+        return value is not None and value > 0 and prior_value is not None and prior_value > 0
+
+    present_without_valid_prior = [r for r in rows if r[3] is not None and not valid_comparison(r[4], r[5])]
+    missing_despite_valid_prior = [r for r in rows if r[3] is None and valid_comparison(r[4], r[5])]
+    if present_without_valid_prior:
         fail(
-            "yoy is only set when a quarter 350-380 days earlier exists",
-            f"{len(present_without_prior)} row(s), e.g. {present_without_prior[:3]}",
+            "yoy is only set when this quarter and a quarter 350-380 days earlier are both strictly positive",
+            f"{len(present_without_valid_prior)} row(s), e.g. {present_without_valid_prior[:3]}",
         )
     else:
-        ok("yoy is only set when a quarter 350-380 days earlier exists")
-    if missing_despite_prior:
+        ok("yoy is only set when this quarter and a quarter 350-380 days earlier are both strictly positive")
+    if missing_despite_valid_prior:
         fail(
-            "yoy is filled in whenever a matching prior-year quarter exists",
-            f"{len(missing_despite_prior)} row(s) left NULL despite one existing, e.g. {missing_despite_prior[:3]}",
+            "yoy is filled in whenever this quarter and a matching prior-year quarter are both strictly positive",
+            f"{len(missing_despite_valid_prior)} row(s) left NULL despite both being positive, e.g. {missing_despite_valid_prior[:3]}",
         )
     else:
-        ok("yoy is filled in whenever a matching prior-year quarter exists")
+        ok("yoy is filled in whenever this quarter and a matching prior-year quarter are both strictly positive")
 
 
 def check_q4_eps_null(con: duckdb.DuckDBPyConnection) -> None:
@@ -443,6 +452,44 @@ def _mutator_21_quarters(good: list[dict]) -> list[dict]:
     return rows + _build_good_quarters(9001, "revenue", 21, date(2023, 1, 1), 1000.0, 50.0, is_eps=False)
 
 
+def _mutator_yoy_set_despite_zero_prior(good: list[dict]) -> list[dict]:
+    """TASKS.md Q8/Q10: yoy must follow the same rule as the annual `growth` view -- NULL
+    unless both this quarter and the matching prior-year quarter are strictly positive, not
+    merely "the prior isn't exactly zero". Adds a self-contained pair of rows on their own cik
+    (so nothing else's precomputed ttm/yoy depends on either value) where the prior quarter is
+    exactly zero but yoy is set anyway."""
+    rows = _clone(good)
+    cik = 9101
+    prior_end = date(2022, 1, 1)
+    current_end = prior_end + timedelta(days=365)
+    rows.append({
+        "cik": cik, "metric": "revenue", "period_start": prior_end - timedelta(days=91),
+        "period_end": prior_end, "fiscal_quarter": 1, "value": 0.0, "unit": "USD", "yoy": None, "ttm": None,
+    })
+    rows.append({
+        "cik": cik, "metric": "revenue", "period_start": current_end - timedelta(days=91),
+        "period_end": current_end, "fiscal_quarter": 1, "value": 50.0, "unit": "USD", "yoy": 999.0, "ttm": None,
+    })
+    return rows
+
+
+def _mutator_quarter_boundary_shifted_a_few_days(good: list[dict]) -> list[dict]:
+    """A real SEC filing sometimes reports one quarter's boundary a couple of days off from the
+    quarter immediately before or after it -- a 52/53-week fiscal calendar (TASKS.md Q9/Q9b,
+    e.g. cik 914025's real data). Shifting one quarter's whole period_start/period_end by the
+    same couple of days (so its own length is unchanged) must not trip any structural check:
+    none of them actually require period_start(i) == period_end(i-1) in the first place -- they
+    only ever look at period_end-to-period_end spans (230-310 for TTM, 350-380 for YoY) -- and a
+    2-day shift is small enough that every such span stays well inside those windows. A clean
+    pass here demonstrates this suite's date handling is already as tolerant as the real
+    implementation (dedupe_annual / nearby_end), not something that needs a code change."""
+    rows = _clone(good)
+    r = _find_first(rows, lambda r: r["metric"] == "revenue" and r["fiscal_quarter"] == 2)
+    r["period_start"] += timedelta(days=2)
+    r["period_end"] += timedelta(days=2)
+    return rows
+
+
 SELF_TEST_SCENARIOS = {
     "120_day_quarter": (_mutator_120_day_quarter, {"check_quarter_length"}),
     "duplicate_row": (_mutator_duplicate_row, {"check_no_duplicates"}),
@@ -452,6 +499,8 @@ SELF_TEST_SCENARIOS = {
     "q4_eps_has_value": (_mutator_q4_eps_value, {"check_q4_eps_null"}),
     "tsm_row_exists": (_mutator_tsm_row_exists, {"check_tsm_has_no_quarters"}),
     "21_quarters": (_mutator_21_quarters, {"check_max_20_quarters"}),
+    "yoy_set_despite_zero_prior": (_mutator_yoy_set_despite_zero_prior, {"check_yoy"}),
+    "quarter_boundary_shifted_a_few_days": (_mutator_quarter_boundary_shifted_a_few_days, set()),
 }
 
 
