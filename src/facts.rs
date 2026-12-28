@@ -210,7 +210,7 @@ pub fn annual_series(concept: &Concept, kind: Kind, per_share: bool) -> Option<(
     Some((unit.to_string(), out))
 }
 
-fn concept<'a>(facts: &'a CompanyFacts, taxonomy: &str, tag: &str) -> Option<&'a Concept> {
+pub(crate) fn concept<'a>(facts: &'a CompanyFacts, taxonomy: &str, tag: &str) -> Option<&'a Concept> {
     facts.facts.get(taxonomy).and_then(|t| t.get(tag))
 }
 
