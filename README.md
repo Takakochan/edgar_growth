@@ -21,6 +21,8 @@ Nebius Token Factory fallback for companies whose XBRL tags aren't in the built-
    company with an annual value in the last 3 years, up to 4 same-industry peers are picked
    (same 4-digit SIC, widening to 3 then 2 digits only as far as needed to find 4) and ranked by
    closeness of total assets (`src/peers.rs`) — written to `peers.parquet`.
+6. **Quarterly/TTM** — a separate per-metric quarterly series (`src/quarterly.rs`), written to
+   `quarterly.parquet`; see "Quarterly and TTM data" below.
 
 Everything except `tag_map.csv` is rebuilt from scratch each run.
 
@@ -31,6 +33,36 @@ Everything except `tag_map.csv` is rebuilt from scratch each run.
 - `tag = NONE` → the company has no such metric (e.g. banks often have no operating income).
 - To fix a wrong LLM answer, edit the row and set `source` to `manual`. Manual rows are
   never overwritten.
+
+## Quarterly and TTM data
+
+In addition to the annual `growth`/`summary` views, `ingest` derives a per-metric quarterly
+series, capped at the latest 20 quarters per (company, metric), written to `quarterly.parquet`:
+
+- 3-month values come directly from 10-Q/10-K duration facts (~80-100 days); when only a
+  cumulative 6- or 9-month fact is available, the missing quarter is recovered as the
+  cumulative difference.
+- Q4 is "annual − Q1-Q3" (never for `eps`, which is always `NULL` for Q4 and has no TTM at all).
+  It's skipped entirely — no Q4 row, and so no labeled Q1-Q3 for that fiscal year either — when
+  the gap to the previous fiscal year-end isn't 350-380 days, which is what a real fiscal-year-
+  end change looks like (e.g. a company moving from a September to a December year-end;
+  directly-reported 10-Q quarters for that year are unaffected, only the derived/labeled chain
+  is left out).
+- TTM is the trailing 4-quarter sum, only when all 4 quarters are truly consecutive (the
+  4th-back quarter ends 230-310 days earlier); YoY compares against the quarter ending 350-380
+  days earlier. Both follow the same sign rule as the annual `growth` view: a comparison is made
+  only when both values being compared are strictly positive, otherwise it's `NULL` — not merely
+  "the other side isn't exactly zero".
+- 20-F filers (foreign private issuers, who never file a 10-Q) get zero quarterly rows.
+
+`tests/quarterly_expected.csv` (human-authored, never edited by Claude) pins specific real
+values; `scripts/test_quarterly.py` (run by `loop.sh`) checks those plus the structural rules
+above against every row, not just the ones the CSV happens to cover. `python3 -I
+scripts/test_quarterly.py --self-test` builds its own small synthetic table and confirms each
+structural check fails exactly when — and only when — the one invariant it's responsible for is
+actually broken; also run by `loop.sh`. The same invariants are checked again, independently, in
+`verify` (`src/verify.rs`'s `quarterly_*` checks), which runs against the real, full dataset in
+`nightly.yml`, not just the 5-company dev fixture.
 
 ## Dev loop
 
@@ -91,7 +123,9 @@ K failed`.
 `site/` is a static, no-build-step page (`index.html`, `app.js`, `style.css`) that reads
 `/data/<file>` with DuckDB-WASM in the browser — search a company, compare it against up to 4
 same-industry peers (from the `peers` table), see a metrics table and an indexed-to-100 or
-year-over-year chart (uPlot). All the SQL it runs lives in `site/queries.js`; `scripts/loop.sh`
+year-over-year chart (uPlot), and switch the chart between Annual/Quarterly/TTM (persisted in
+the URL; a 20-F filer shows a note that it has no quarterly data instead). All the SQL it runs
+lives in `site/queries.js`; `scripts/loop.sh`
 runs that same SQL (via `scripts/test_site_queries.py`, using the Python `duckdb` package)
 against the 5-company Parquet export it already produces, so a broken query fails the dev loop.
 
