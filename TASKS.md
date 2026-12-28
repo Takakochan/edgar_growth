@@ -47,7 +47,7 @@
     deploy_pages.sh の 25MiB のチェックは、画面のファイルに対して残す。
   - 完了条件：loop.sh が通り、workflow の YAML が正しい形（actionlint などで確かめる）。
 
-- [ ] T5：README と CLAUDE.md の「済んだこと」を更新する。手元で画面を確かめる手順も、wrangler pages dev を使う形に書き直す。
+- [x] T5：README と CLAUDE.md の「済んだこと」を更新する。手元で画面を確かめる手順も、wrangler pages dev を使う形に書き直す。
 
 ## 決定待ち
 （ここに、人が決めることを書いて止まる）

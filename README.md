@@ -89,24 +89,35 @@ K failed`.
 ## Search screen (site/)
 
 `site/` is a static, no-build-step page (`index.html`, `app.js`, `style.css`) that reads
-`site/data/*.parquet` with DuckDB-WASM in the browser — search a company, compare it against up
-to 4 same-industry peers (from the `peers` table), see a metrics table and an indexed-to-100 or
+`/data/<file>` with DuckDB-WASM in the browser — search a company, compare it against up to 4
+same-industry peers (from the `peers` table), see a metrics table and an indexed-to-100 or
 year-over-year chart (uPlot). All the SQL it runs lives in `site/queries.js`; `scripts/loop.sh`
 runs that same SQL (via `scripts/test_site_queries.py`, using the Python `duckdb` package)
 against the 5-company Parquet export it already produces, so a broken query fails the dev loop.
 
-To look at it locally:
+In production, `/data/<file>` is answered by the Cloudflare Pages Function at
+`functions/data/[[path]].js`, which reads `latest/<file>` from an R2 bucket (binding `DATA`,
+declared in `wrangler.toml`) — nightly.yml's `scripts/upload_r2.sh` keeps that bucket current.
+To see the same thing locally, run `wrangler pages dev` with a local (non-Cloudflare) R2
+emulation, seeded from an export directory:
 
 ```bash
-# after a real ingest with --export (see "Local use" above), or after ./scripts/loop.sh:
-mkdir -p site/data
-cp out/*.parquet site/data/        # or data/loop_export/*.parquet for the 5 test companies
-cp out/meta.json site/data/        # same directory loop.sh / ingest wrote to
-python3 -m http.server -d site
+# after a real ingest with --export out (see "Local use" above), or ./scripts/loop.sh's own
+# data/loop_export for the 5 test companies — either way, call the export directory $OUT below:
+OUT=out   # or: OUT=data/loop_export
+
+for f in "$OUT"/*.parquet "$OUT"/meta.json; do
+  npx wrangler r2 object put "edgar-growth-data/latest/$(basename "$f")" \
+    --local --persist-to=.wrangler/state --file="$f"
+done
+
+npx wrangler pages dev site --r2=DATA=edgar-growth-data --persist-to=.wrangler/state
 ```
 
-Then open `http://localhost:8000/`. `site/data/*.parquet` and `site/data/meta.json` are
-generated output, not committed (see `.gitignore`).
+Then open the URL wrangler prints (typically `http://localhost:8788`). This never touches real
+Cloudflare — `--local`/`--persist-to` keep both the R2 emulation and the Pages dev server
+entirely on disk under `.wrangler/` (already gitignored). `scripts/test_r2_serving.py` (run by
+`loop.sh`) does the same thing automatically, as a test, against `data/loop_export`.
 
 ## GitHub Actions setup
 
@@ -127,34 +138,44 @@ generated output, not committed (see `.gitignore`).
    its summary too — a FAIL here stops the workflow before anything below is committed or
    published.
 6. Commits `tag_map.csv` if it changed, and uploads the exported Parquet files to the
-   `data-latest` release.
-7. Copies the exported Parquet and `meta.json` into `site/data`, refuses to continue if any file
-   there is at or over Cloudflare Pages' 25 MiB per-file limit, then deploys `site/` to Cloudflare
-   Pages (creating the `edgar-growth` project first if it doesn't exist yet).
+   `data-latest` release (kept alongside R2, for now, as a separate copy of the same data).
+7. Runs `scripts/upload_r2.sh edgar-growth-data out data/edgar.duckdb`: uploads the exported
+   Parquet and `meta.json` to the R2 bucket's `latest/` prefix (what `functions/data/[[path]].js`
+   serves to the screen), the full `data/edgar.duckdb` to `history/<today>/`, and deletes
+   `history/` dates older than 30 days.
+8. Deploys `site/` (the screen's own files plus `functions/` and `wrangler.toml` — no Parquet) to
+   Cloudflare Pages, refusing to continue first if any file there is at or over Cloudflare Pages'
+   25 MiB per-file limit (creating the `edgar-growth` project first if it doesn't exist yet).
 
 Setup:
 
 1. Repository secrets: `SEC_USER_AGENT` (e.g. `Takako Kunugi you@example.com`, used for every
    SEC request including the XBRL instance-document fetches), `NEBIUS_API_KEY` (the LLM
    fallback; CI never sets this for `loop.sh`, only for the real `ingest` step), and
-   `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` (for the Cloudflare Pages deploy step — the
-   token needs Account / Cloudflare Pages / Edit permission).
-2. Settings → Actions → General → Workflow permissions: **Read and write** (the workflow also
+   `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` (for the R2 upload and Cloudflare Pages
+   deploy steps — the token needs Account / Cloudflare Pages / Edit and Workers R2 Storage /
+   Edit permission).
+2. An R2 bucket named `edgar-growth-data` must already exist in the Cloudflare account —
+   `scripts/upload_r2.sh` only uploads into it, it never creates the bucket itself. Create it
+   once via the dashboard or `wrangler r2 bucket create edgar-growth-data`.
+3. Settings → Actions → General → Workflow permissions: **Read and write** (the workflow also
    declares `permissions: contents: write` itself, to commit `tag_map.csv` and upload release
    assets).
-3. Run once by hand (Actions → nightly-edgar → Run workflow) with a small `llm_limit`
+4. Run once by hand (Actions → nightly-edgar → Run workflow) with a small `llm_limit`
    (e.g. 50) and check the log — and the job summary — before letting the schedule run.
 
-Outputs: `tag_map.csv` committed to the repo, Parquet files on the `data-latest` release.
+Outputs: `tag_map.csv` committed to the repo, Parquet files on the `data-latest` release, and
+the same Parquet/`meta.json`/`edgar.duckdb` on R2 (what the live screen actually reads from).
 
 ### Redeploying just the site
 
-If you only changed something under `site/` (not the data), `.github/workflows/deploy-site.yml` is
-faster than waiting on (or re-running) the full nightly job: it runs `check_protected.sh`, pulls
-the Parquet and `meta.json` already sitting on the `data-latest` release (no SEC download, no
-`loop.sh`, no ingest), and deploys `site/` to Cloudflare Pages the same way nightly.yml does. Run it
-by hand from Actions → deploy-site → Run workflow. It needs the same `CLOUDFLARE_API_TOKEN` /
-`CLOUDFLARE_ACCOUNT_ID` secrets as nightly.yml; no other setup.
+If you only changed something under `site/` or `functions/` (not the data), run
+`.github/workflows/deploy-site.yml` by hand from Actions → deploy-site → Run workflow — faster
+than waiting on (or re-running) the full nightly job. It just runs `check_protected.sh` and
+deploys `site/` to Cloudflare Pages the same way nightly.yml does (no SEC download, no
+`loop.sh`, no ingest, nothing to fetch for R2 either — the screen reads R2 at request time, so
+redeploying the screen alone doesn't need any copy of the data). It needs the same
+`CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` secrets as nightly.yml; no other setup.
 
 `tests/fixtures/` (companyfacts JSON for the `tests/expected.csv` companies, TSM's XBRL instance
 document under `tests/fixtures/xbrl/`, and 5 small hand-written submissions.json files under

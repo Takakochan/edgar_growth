@@ -491,6 +491,54 @@ Cloudflare Pages の「A project with this name already exists. [code: 8000002]�
   返す（デプロイせずに止まる）、(5) 25MiB 以上のファイルがあれば wrangler を一度も呼ばずに
   止まる、の5パターンを確認。
 
+TASKS.md「R2 にデータを置き、Pages Functions で配る」の T0〜T5 をすべて終えた（ユーザー指示、2026-12-28）：
+データの配信元を GitHub Release から Cloudflare R2 + Pages Functions に移した。
+- T0（人が承認・コミット済み）：`scripts/test_r2_serving.py`。`wrangler pages dev`（ローカルの
+  R2 の模擬、`--r2 DATA=edgar-growth-data`）を起動し、`loop.sh` の書き出しを模擬 R2 の `latest/`
+  に入れた上で、GET・Range（`a-b`・`a-`・`-n` の3形）・HEAD・404・ETag・Cache-Control・
+  `site/queries.js` の全 SQL を確認する。実装の前なので FAIL するのが正しい、という前提で
+  書いた。`loop.sh` に組み込み（これが FAIL でも下の `verify` は必ず回る——`set +e`/`set -e` で
+  囲い、終了コードは最後に合算する）。
+- T1：`functions/data/[[path]].js`（新規）。R2（binding `DATA`）の `latest/<ファイル名>` を返す。
+  許可するのはちょうど1セグメントの `*.parquet` か `meta.json` だけ（`..` を含む・複数セグメント
+  ならそもそも R2 に聞かずに404）。Range（`a-b`・`a-`・`-n`）・HEAD・ETag（R2 の `httpEtag`）・
+  `Cache-Control: max-age=300` に対応。
+  ハマった点：`/data/../x` が実装前後どちらでも 200 のままだった。原因は Cloudflare Pages の
+  既定の「一致するものが無ければ `index.html` を 200 で返す」フォールバック——`../` は
+  Functions のルーティングに届く前に解決されてしまい、そもそもこの Function が呼ばれていなかった
+  （`params.path` をログに出す最小再現で確認）。`site/404.html` を足すとこのフォールバックが
+  止まる（Cloudflare の既定の仕様）ことを確認し、追加して解決。
+  あわせて `.gitignore` の `data/` が無名指定（先頭にスラッシュ無し）だったため、新しく作った
+  `functions/data/` もこのルールにマッチして追跡対象から外れてしまっていたバグを発見・修正
+  （`/data/` に変更。`site/data/*.parquet` 等の個別ルールは変更不要）。
+- T2：`wrangler.toml`（新規）に `[[r2_buckets]] binding = "DATA" bucket_name =
+  "edgar-growth-data"` を追加。T0 が元々使っていた `--r2=DATA=edgar-growth-data` という CLI
+  引数と衝突しない（同じ binding を二重に言っているだけ）ことを、模擬プロジェクトで確認済み。
+- T3：`scripts/upload_r2.sh`（新規）。`out/*.parquet` と `meta.json` を `latest/` に、
+  duckdb ファイルを `history/<今日の日付（UTC）>/` に上げ、`history/` の 30日より古い日付を
+  消す。`wrangler r2 object` には一覧（list）コマンドが無い（get/put/delete のみ）ため、
+  実際に何があるかを調べる代わりに、今日の日付から日数を逆算して候補日を計算し、
+  idempotent な delete（無い・すでに消した鍵を消してもエラーにならない）を毎回投げる方式に
+  した（31〜60日前の30日分を毎回チェックすることで、数回の実行漏れも自然に追いつく）。
+  `scripts/test_upload_r2.sh`（新規、偽の wrangler、`loop.sh` から回す）：アップロード対象の
+  一覧（`*.parquet`・`meta.json` のみ、他のファイルは無視）、30日の境目（固定した「今日」に対し
+  31日前・60日前は消す、30日前・61日前は消さない、ちょうど30件消す）、wrangler のエラーで
+  止まること（アップロード側・削除側それぞれ）、の18チェックを確認。
+- T4：`nightly.yml`：`verify` の後、Pages へのデプロイの前に `upload_r2.sh` を呼ぶ。
+  Parquet を `site/data` にコピーして Pages にまとめて上げていた「Prepare site/data」の
+  ステップは削除（画面は `/data/<file>` を R2 から都度読むので、デプロイに含める必要が
+  無くなった）。GitHub Release への公開は「決まっていること」通りそのまま継続。
+  `deploy-site.yml`：Release から Parquet/meta.json を取ってくる処理そのものを削除（画面だけの
+  再デプロイにはもうデータが要らない）。両方とも `deploy_pages.sh` の25MiBチェックは変更なし
+  （対象が画面自身の小さいファイルだけになった）。`actionlint`（PyPI の `actionlint-py` の
+  wheel——このマシンには curl/wget が無く、GitHub Release のバイナリを直接は取れないため）で
+  3つの workflow すべてが通ることを確認。
+- T5（このコミット）：README の「Search screen」節を、手元の確認手順も `wrangler pages dev`
+  （`--local`/`--persist-to` でローカル完結、Cloudflare には繋がない）を使う形に書き直し、
+  実際にその通りコマンドを打ってブラウザで AAPL を検索・選択し、表とグラフが出ることを確認した。
+  「GitHub Actions setup」節・「Redeploying just the site」節を T3/T4 の新しい手順に合わせて
+  更新（R2 バケットを事前に作る必要がある旨も追記）。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。
