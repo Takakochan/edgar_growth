@@ -55,7 +55,7 @@ jobs:
       # loop.sh's "site queries" step (scripts/test_site_queries.py) needs the Python duckdb
       # package — missing here before, which only surfaced as a ModuleNotFoundError deep inside
       # loop.sh, well after ingest had already run.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install -r scripts/requirements.txt
