@@ -41,7 +41,7 @@
     wrangler のエラーで止まること、を確かめる。loop.sh から回す。
   - 完了条件：テストが通る。
 
-- [ ] T4：nightly.yml と deploy-site.yml を変える
+- [x] T4：nightly.yml と deploy-site.yml を変える
   - nightly：verify のあと、Pages に上げる前に upload_r2.sh を回す。
   - 両方：Parquet を site/data にコピーするのをやめる（Pages には画面のファイルと functions/ だけを上げる）。
     deploy_pages.sh の 25MiB のチェックは、画面のファイルに対して残す。

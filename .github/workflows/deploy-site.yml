@@ -1,8 +1,10 @@
 name: deploy-site
 
-# Redeploys only site/ (index.html, app.js, style.css, queries.js) to Cloudflare Pages, using
-# whatever Parquet nightly.yml last published to the "data-latest" release. For a screen-only
-# fix: no need to wait for (or trigger) a full SEC re-ingest just to see it live.
+# Redeploys only site/ (screen files + functions/data/[[path]].js + wrangler.toml) to Cloudflare
+# Pages. TASKS.md T4: the screen now reads /data/<file> from R2 at request time (via that
+# Function), not from a Parquet copy bundled into the deploy — nightly.yml's upload_r2.sh keeps
+# R2 current separately — so this workflow has no data to fetch at all. For a screen-only fix:
+# no need to wait for (or trigger) a full SEC re-ingest just to see it live.
 on:
   workflow_dispatch:
 
@@ -28,24 +30,6 @@ jobs:
       # before doing anything else.
       - name: Check protected files and CLAUDE.md section (last 20 commits)
         run: ./scripts/check_protected.sh --max-count=20 HEAD
-
-      - name: Fetch Parquet and meta.json from the "data-latest" release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p site/data
-          gh release download data-latest --pattern '*.parquet' --dir site/data --clobber
-          if gh release download data-latest --pattern 'meta.json' --dir site/data --clobber 2>/dev/null; then
-            echo "meta.json found on the release"
-          else
-            # nightly.yml now uploads meta.json alongside the Parquet files, so this only fires
-            # for a release published before that change. app.js's loadMeta tolerates a meta.json
-            # with no company_count, so a date is all this needs to supply.
-            echo "meta.json not on the release — building one from the release's publish date"
-            published_at=$(gh release view data-latest --json publishedAt -q .publishedAt)
-            printf '{"generated_at": "%s"}\n' "$published_at" > site/data/meta.json
-          fi
-          ls -lh site/data
 
       - name: Deploy to Cloudflare Pages
         env:
