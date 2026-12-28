@@ -380,6 +380,27 @@ revenue では LLM を使わない方針（上記「人が確認したこと」�
   横に並ぶようにした。軸ラベルは `axes[].splits` を上書きして各グループの中心（元の年）にだけ
   出すようにした（半透明の塗りで隠す前回の応急処置は不要になり削除）。
 
+全社で確かめて見つかった、上場していない会社が同業に入る件も対応済み（ユーザー指摘、2026-12-28）：
+- `db::build_peers` の候補プール（`pool`）がこれまで `companies` 全件（`listed`/`recent` による
+  絞り込みなし）だったため、`targets`（比べられる側）には適用していた「上場していて直近3年以内の
+  年次値がある」という条件が、候補側には一切かかっていなかった。これにより、ティッカーの無い
+  子会社（AAPL の同業に出た Dell International L.L.C.）や、ティッカーの無い古い届け出だけの
+  CIK（GOOGL の同業に出た、2015年の持株会社再編より前の "Google Inc."）が、総資産さえ近ければ
+  同業候補に選ばれてしまっていた。`pool` にも `targets` と同じ `listed && recent` の絞り込みを
+  適用して直した。あわせて `listed` の定義を `EXISTS (tickers 内に行がある)` から
+  `companies.primary_ticker IS NOT NULL` という列の直接参照に変更（`tickers` に行はあっても
+  代表のティッカーが付かないケースは現状起きないはずだが、「代表のティッカーがある」という
+  ユーザーの要求によりストレートに対応させた）。`src/db.rs` にユニットテストを追加：
+  ティッカーが無い会社・直近データが無い会社（総資産は一番近い）が、両方とも候補からも
+  ターゲットからも外れ、残った1社だけが同業として選ばれることを確認
+  （`build_peers_excludes_tickerless_and_stale_candidates_even_when_closest`）。
+- `src/verify.rs` に `peer_ticker`（peers の各行の peer 側に primary_ticker が付いているか）
+  チェックを追加。これは**まだ `src/verify.rs` に書いただけで、この回のコミットには含めていない**
+  （ユーザー指示：verify.rs の変更は書くだけでコミットしない）。
+- `ingest` の「レートが無かった通貨」の出力を `ARS: 13 companies`（行末が "companies" になり
+  grep で見落としやすい）から `ARS (13 companies)` に変更（`src/main.rs` の
+  `print_unknown_currencies`）。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。

@@ -138,7 +138,7 @@ pub fn build_peers(conn: &Connection, fx_rates: &HashMap<String, f64>) -> Result
     let mut stmt = conn.prepare(
         "SELECT c.cik, coalesce(c.sic, ''),
                 sa.latest_value, sa.unit, sr.latest_value, sr.unit,
-                EXISTS (SELECT 1 FROM tickers t WHERE t.cik = c.cik) AS listed,
+                c.primary_ticker IS NOT NULL AS listed,
                 EXISTS (SELECT 1 FROM facts_annual f WHERE f.cik = c.cik
                         AND date_diff('day', f.period_end, CURRENT_DATE) <= 1096) AS recent
          FROM companies c
@@ -180,13 +180,14 @@ pub fn build_peers(conn: &Connection, fx_rates: &HashMap<String, f64>) -> Result
         })
         .collect();
 
-    let pool: Vec<CompanyInfo> = infos.clone();
-    let targets: Vec<CompanyInfo> = infos
-        .into_iter()
-        .zip(rows.iter())
-        .filter(|(_, (_, _, _, _, _, _, listed, recent))| *listed && *recent)
-        .map(|(info, _)| info)
-        .collect();
+    // Both the candidate pool and the targets need a primary_ticker (so a subsidiary or an
+    // inactive pre-reorg CIK with no ticker — e.g. Dell International L.L.C., the old "Google
+    // Inc." CIK — is never proposed as someone's peer) and recent data (so a company's own
+    // closeness ranking isn't compared against stale figures either).
+    let eligible = |(_, (_, _, _, _, _, _, listed, recent)): &(_, &(_, _, _, _, _, _, bool, bool))| *listed && *recent;
+    let pool: Vec<CompanyInfo> =
+        infos.iter().cloned().zip(rows.iter()).filter(eligible).map(|(info, _)| info).collect();
+    let targets: Vec<CompanyInfo> = infos.into_iter().zip(rows.iter()).filter(eligible).map(|(info, _)| info).collect();
 
     let peer_rows = peers::compute_peers(&targets, &pool);
     let mut app = conn.appender("peers")?;
@@ -362,6 +363,61 @@ mod tests {
             rows,
             vec![(1, 2, 1, "sic4".to_string(), "3571".to_string()), (2, 1, 1, "sic4".to_string(), "3571".to_string())]
         );
+
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("duckdb.wal"));
+    }
+
+    /// A candidate with no `primary_ticker` (a subsidiary filed separately, like Dell
+    /// International L.L.C., or an inactive pre-reorg CIK with no current ticker, like the old
+    /// "Google Inc.") or with only stale (>3-year-old) annual data must never be proposed as
+    /// anyone's peer, even when its total assets are the closest match of all candidates —
+    /// `build_peers` must apply the same `listed && recent` eligibility to the candidate pool
+    /// that it already applied to targets, not just to targets.
+    #[test]
+    fn build_peers_excludes_tickerless_and_stale_candidates_even_when_closest() {
+        let path = std::env::temp_dir().join(format!("edgar_db_peers_eligibility_test_{}.duckdb", std::process::id()));
+        let conn = create(&path).unwrap();
+        let recent_end = (chrono::Utc::now().date_naive() - chrono::Duration::days(100)).to_string();
+        let stale_end = (chrono::Utc::now().date_naive() - chrono::Duration::days(1500)).to_string();
+        conn.execute_batch(
+            "INSERT INTO companies VALUES (1, 'Target', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', 'AAA');
+             INSERT INTO companies VALUES (2, 'Valid peer', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', 'BBB');
+             INSERT INTO companies VALUES (3, 'No ticker', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', NULL);
+             INSERT INTO companies VALUES (4, 'Stale only', NULL, NULL, NULL, '3571', 'x', 'Nasdaq', 'DDD');
+             INSERT INTO tickers VALUES ('AAA', 1, 'Target');
+             INSERT INTO tickers VALUES ('BBB', 2, 'Valid peer');
+             INSERT INTO tickers VALUES ('DDD', 4, 'Stale only');",
+        )
+        .unwrap();
+        {
+            let mut app = conn.appender("facts_stage").unwrap();
+            // cik 2 (1005) is a worse asset match than cik 3 (1002) or cik 4 (1001), but only
+            // cik 2 is both ticker-having and recent — it must be the only peer chosen.
+            for (cik, end, assets) in
+                [(1, &recent_end, 1000.0), (2, &recent_end, 1005.0), (3, &recent_end, 1002.0), (4, &stale_end, 1001.0)]
+            {
+                app.append_row(params![
+                    cik as i64, "total_assets", end, assets, "USD", "us-gaap", "Assets", end, "x1", "priority"
+                ])
+                .unwrap();
+            }
+            app.flush().unwrap();
+        }
+        finalize(&conn).unwrap();
+        let fx_rates = crate::fx::load(Path::new("/nonexistent")).unwrap();
+        let (n, _) = build_peers(&conn, &fx_rates).unwrap();
+
+        let peer_ciks: Vec<i64> = conn
+            .prepare("SELECT peer_cik FROM peers WHERE cik = 1 ORDER BY rank")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(peer_ciks, vec![2], "only cik 2 has both a primary_ticker and recent data");
+        assert_eq!(n, 2, "cik 1 -> cik 2, and cik 2 -> cik 1 (cik 2 is also a target with 1 eligible peer)");
 
         drop(conn);
         let _ = std::fs::remove_file(&path);

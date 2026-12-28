@@ -486,7 +486,9 @@ fn print_unknown_currencies(unknown: &BTreeMap<String, usize>) {
     }
     eprintln!("peers: no fx rate for {} currenc{}:", unknown.len(), if unknown.len() == 1 { "y" } else { "ies" });
     for (currency, count) in unknown {
-        eprintln!("  {currency}: {count} companies");
+        // Parenthesized, not "{currency}: {count} companies", so the line doesn't end in the
+        // word "companies" (easy to grep for and miss that it's actually per-currency detail).
+        eprintln!("  {currency} ({count} compan{})", if *count == 1 { "y" } else { "ies" });
     }
 }
 
