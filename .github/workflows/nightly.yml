@@ -34,6 +34,16 @@ jobs:
       NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # check_protected.sh below walks the last 20 commits with git log/diff-tree, which a
+          # shallow clone (the default fetch-depth: 1) doesn't have.
+          fetch-depth: 0
+
+      # Same check ci.yml runs on every push to main, as a second line of defense here too:
+      # if a Claude commit snuck past ci.yml (or was pushed before ci.yml existed) and touched a
+      # protected file or CLAUDE.md's "人が確認したこと" section, stop before doing anything else.
+      - name: Check protected files and CLAUDE.md section (last 20 commits)
+        run: ./scripts/check_protected.sh --max-count=20 HEAD
 
       - uses: dtolnay/rust-toolchain@stable
       # Bundled DuckDB takes a long time to compile; cache it between runs, and keep the cache

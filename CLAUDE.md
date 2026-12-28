@@ -24,6 +24,10 @@ SEC EDGAR の companyfacts を DuckDB に取り込み、企業の成長性（前
 - `data/` はコミットしない。SEC へのアクセスが必要なら、勝手にダウンロードせず人に頼む。
 - SEC へのアクセスは `SEC_USER_AGENT` を使う。別名の環境変数や既定値を作らない。
 - 「人が確認したこと」の節は人だけが書く。AI は書き足さない。
+- `scripts/check_protected.sh` が、Claude のコミット（メッセージに "Co-Authored-By: Claude" を
+  含むもの）が守るファイルやこの節を変えていないかを確かめる。`.github/workflows/ci.yml`
+  （main への push ごと）と `nightly.yml`（最初に、直近20コミット）が実行し、`loop.sh` は
+  そのチェック自体のテスト（`scripts/test_check_protected.sh`）を回す。
 - 3回試して同じ FAIL が直らないときは、止まって、分かったことと仮説を人に報告する。
 
 ## 済んだこと（2026-12-27）
@@ -220,6 +224,30 @@ revenue では LLM を使わない方針（上記「人が確認したこと」�
   残す）。
 - `actions/checkout` を v4→v7、`actions/cache` を v4→v6 に上げた（どちらも Node.js 20 が
   2026-09-23 に GitHub Actions から使えなくなった後の最新メジャー版）。
+
+守るファイルのチェック（`scripts/check_protected.sh`）を足した（ユーザー指示、2026-12-28）：
+- 与えられた `git rev-list` の範囲のコミットのうち、メッセージに "Co-Authored-By: Claude" を
+  含むもの（= Claude が作ったコミット）が、`tests/expected.csv` / `tests/allowlist.csv` /
+  `tests/llm_expected.csv` / `src/verify.rs` のいずれか、または CLAUDE.md の「人が確認したこと」
+  節（実際のファイルでは「## 」無しの平文見出し。次の「## 」見出しまでが節）を変えていたら、
+  コミットとファイル名を出して exit 1。人のコミットは対象外——何を変えても通る。
+  `REPO_DIR` 環境変数で対象リポジトリを切り替えられる（テスト用）。
+- 実装でハマった点：このマシンの `awk` は mawk で、UTF-8 を1文字として扱わない。見出し行
+  「人が確認したこと：」の末尾コロンを `[:：]?` という文字クラスで拾おうとしたところ、多バイト
+  文字の途中バイトでブラケット式が壊れ、見出し自体にマッチしなくなった（`.` や文字クラスを
+  多バイト文字に使わないのが安全。固定文字列の前方一致はバイト単位の比較として正しく動く）。
+  見出しの前方一致だけを見る実装に直した。
+- `scripts/test_check_protected.sh` を追加：一時 git リポジトリを作り、Claude のコミットが
+  守るファイル／節を変えたら exit 1 に、同じ変更でも人のコミットなら exit 0 になることを
+  8パターン（CSV、verify.rs、守られていないファイル、CLAUDE.md の守られていない節／守る節の
+  書き換え／書き足し、親の無い最初のコミットを含む範囲）で確認。`loop.sh` から呼ぶ
+  （これ自体は git リポジトリを一時ディレクトリに作るだけで、本物の tag_map.csv や companyfacts
+  には触れない）。
+- `.github/workflows/ci.yml` を新規追加：main への push のたびに、`github.event.before..after`
+  の範囲で `check_protected.sh` を回す（before が無い＝新しいブランチのときは直近20コミット）。
+- `nightly.yml` の最初（checkout の直後、他の何より前）にも同じチェックを直近20コミットに対して
+  追加。どちらの workflow も、範囲を正しく辿れるよう checkout を `fetch-depth: 0` にした。
+- CLAUDE.md の「守ること」に、このチェックの存在を1行足した。
 
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。

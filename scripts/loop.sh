@@ -16,6 +16,10 @@ exec > >(tee "$LOG") 2>&1
 TICKERS=$(grep -v '^#' tests/expected.csv | tail -n +2 | cut -d, -f1 | sort -u | tr '\n' ' ')
 echo "tickers: $TICKERS"
 
+# ---- 守るファイルのチェック（scripts/check_protected.sh）自体のテスト
+echo "== check_protected"
+./scripts/test_check_protected.sh
+
 # ---- fixtures（対象企業の companyfacts JSON と ticker 表）
 if [ "${REFRESH:-0}" = 1 ] || [ ! -f "$FIX/company_tickers.json" ]; then
   for f in data/companyfacts.zip data/company_tickers.json; do
