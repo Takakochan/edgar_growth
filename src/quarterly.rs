@@ -161,6 +161,58 @@ pub fn extract_quarterly(facts: &CompanyFacts, metric: &Metric) -> Vec<QuarterPo
     merged.into_values().collect()
 }
 
+/// One quarter end's TTM and YoY (TASKS.md Q3), computed over a full Q1-Q4 sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtmYoy {
+    pub end: NaiveDate,
+    pub ttm: Option<f64>,
+    pub yoy: Option<f64>,
+}
+
+/// TTM: the sum of this quarter and the 3 immediately preceding ones *in the sequence*, but
+/// only when they're genuinely consecutive — the one 3 positions back must end 230-310 days
+/// before this one (a real gap, a missing quarter, shows up as a much longer span) — and all
+/// four actually have a value (a Q4 EPS entry, value None, can never anchor or complete a TTM).
+/// Never for a per-share metric (Metric::per_share) — there's no TTM EPS, a human decision
+/// (CLAUDE.md).
+///
+/// YoY: vs. the closest quarter in the sequence whose end is 350-380 days before this one's —
+/// unlike TTM this doesn't require positional adjacency (a quarter can be missing without
+/// breaking it) — as `(value - prior) / abs(prior)`. Deliberately *not* the annual growth
+/// view's extra rule (NULL on a sign flip, db.rs's `growth` view): tests/quarterly_expected.csv
+/// and TASKS.md's own quarterly policy never mention that exception, and Q0's check_yoy
+/// requires yoy to be set whenever any matching prior value exists, sign flip or not — adding
+/// the annual rule here would make that check fail the first time a real company's quarter
+/// swings from a loss to a profit (or back) year over year. Only an exact zero prior value is
+/// left NULL (otherwise division by zero), and a prior quarter that exists but itself has no
+/// value (another Q4 EPS case) is treated as no match, same as Q0's own check does.
+pub fn ttm_and_yoy(quarters: &[(NaiveDate, Option<f64>)], per_share: bool) -> Vec<TtmYoy> {
+    let mut sorted = quarters.to_vec();
+    sorted.sort_by_key(|&(end, _)| end);
+    let mut out = Vec::with_capacity(sorted.len());
+    for (i, &(end, value)) in sorted.iter().enumerate() {
+        let ttm = if per_share || i < 3 {
+            None
+        } else {
+            let (end_3_back, _) = sorted[i - 3];
+            if !(230..=310).contains(&(end - end_3_back).num_days()) {
+                None
+            } else {
+                sorted[i - 3..=i].iter().map(|&(_, v)| v).collect::<Option<Vec<f64>>>().map(|vs| vs.iter().sum())
+            }
+        };
+        let yoy = value.and_then(|v| {
+            let prior = sorted[..i]
+                .iter()
+                .rev()
+                .find_map(|&(e, pv)| (350..=380).contains(&(end - e).num_days()).then_some(pv).flatten());
+            prior.filter(|&p| p != 0.0).map(|p| (v - p) / p.abs())
+        });
+        out.push(TtmYoy { end, ttm, yoy });
+    }
+    out
+}
+
 /// Derives each fiscal year's Q4 as the annual total minus Q1+Q2+Q3 (TASKS.md Q2). Never for a
 /// per-share metric — Q4 EPS is always left empty, a human decision, never derived (CLAUDE.md).
 ///
@@ -668,5 +720,88 @@ mod tests {
         assert_eq!(q1.value, 500.0, "us-gaap:Assets (first in the priority list) must win over ifrs-full:Assets");
         let q2 = pts.iter().find(|p| p.end == NaiveDate::from_ymd_opt(2025, 6, 30).unwrap()).unwrap();
         assert_eq!(q2.value, 550.0);
+    }
+
+    fn d(days: i64) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2020, 1, 1).unwrap() + chrono::Duration::days(days)
+    }
+
+    /// Four genuinely consecutive quarters (91-day spacing, span to the 4th back = 273 days,
+    /// within 230-310): TTM is exactly their sum.
+    #[test]
+    fn ttm_present_for_four_consecutive_quarters() {
+        let q = vec![(d(0), Some(10.0)), (d(91), Some(20.0)), (d(182), Some(30.0)), (d(273), Some(40.0))];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[3].ttm, Some(100.0));
+    }
+
+    /// Four entries exist positionally, but the one 3 back is 482 days before this one (an
+    /// earlier gap) — not 230-310 days — so this isn't really 4 consecutive quarters: TTM None.
+    #[test]
+    fn ttm_none_when_the_fourth_back_is_too_far() {
+        let q = vec![(d(-300), Some(1.0)), (d(0), Some(10.0)), (d(91), Some(20.0)), (d(182), Some(30.0))];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[3].ttm, None);
+    }
+
+    /// There's no TTM EPS at all — per_share suppresses it even over an otherwise-perfect
+    /// 4-consecutive-quarter chain.
+    #[test]
+    fn ttm_none_for_per_share_metric() {
+        let q = vec![(d(0), Some(1.0)), (d(91), Some(1.1)), (d(182), Some(1.2)), (d(273), Some(1.3))];
+        let out = ttm_and_yoy(&q, true);
+        assert!(out.iter().all(|o| o.ttm.is_none()));
+    }
+
+    /// A positionally-adjacent, correctly-spaced quarter with no value at all (a Q4 EPS-style
+    /// entry) can never complete a TTM sum, even though the span check alone would pass.
+    #[test]
+    fn ttm_none_when_one_of_the_four_has_no_value() {
+        let q = vec![(d(0), Some(10.0)), (d(91), Some(20.0)), (d(182), None), (d(273), Some(40.0))];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[3].ttm, None);
+    }
+
+    /// YoY is deliberately not NULLed on a sign flip (unlike db.rs's annual `growth` view) —
+    /// Q0's check_yoy requires it whenever a matching prior value exists, sign flip or not.
+    #[test]
+    fn yoy_present_even_across_a_sign_flip() {
+        let q = vec![(d(0), Some(-20.0)), (d(365), Some(50.0))];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[1].yoy, Some((50.0 - -20.0) / 20.0));
+    }
+
+    /// No quarter at all exists 350-380 days earlier: yoy is None.
+    #[test]
+    fn yoy_none_without_a_matching_prior_quarter() {
+        let q = vec![(d(0), Some(10.0))];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[0].yoy, None);
+    }
+
+    /// A quarter 350-380 days earlier exists, but it has no value of its own (a Q4 EPS entry) —
+    /// treated as no match at all, the same way Q0's own check_yoy treats it (it pulls `b.value`,
+    /// which is NULL here, as its "prior_value" signal).
+    #[test]
+    fn yoy_none_when_matching_prior_quarter_has_no_value() {
+        let q = vec![(d(0), None), (d(365), Some(50.0))];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[1].yoy, None);
+    }
+
+    /// The current quarter itself has no value (Q4 EPS): yoy is None regardless of any prior.
+    #[test]
+    fn yoy_none_when_this_quarters_value_is_none() {
+        let q = vec![(d(0), Some(10.0)), (d(365), None)];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[1].yoy, None);
+    }
+
+    /// An exact zero prior value is left NULL rather than dividing by zero.
+    #[test]
+    fn yoy_none_when_prior_value_is_exactly_zero() {
+        let q = vec![(d(0), Some(0.0)), (d(365), Some(50.0))];
+        let out = ttm_and_yoy(&q, false);
+        assert_eq!(out[1].yoy, None);
     }
 }
