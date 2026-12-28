@@ -9,7 +9,7 @@
 //! quarters, so it wasn't needed to pass it, but would need revisiting for a company with a
 //! recent split once this runs against the real, full dataset.
 
-use crate::facts::{concept, CompanyFacts, Concept, Fact, Obs};
+use crate::facts::{self, concept, CompanyFacts, Concept, Fact, Obs};
 use crate::metrics::Metric;
 use chrono::NaiveDate;
 use std::collections::BTreeMap;
@@ -149,6 +149,142 @@ pub fn extract_quarterly(facts: &CompanyFacts, metric: &Metric) -> Vec<QuarterPo
         for (end, (start, obs)) in series {
             merged.entry(end).or_insert(QuarterPoint {
                 start,
+                end,
+                value: obs.value,
+                unit: unit.clone(),
+                tag: tag.to_string(),
+                filed: obs.filed,
+                accn: obs.accn,
+            });
+        }
+    }
+    merged.into_values().collect()
+}
+
+/// Derives each fiscal year's Q4 as the annual total minus Q1+Q2+Q3 (TASKS.md Q2). Never for a
+/// per-share metric — Q4 EPS is always left empty, a human decision, never derived (CLAUDE.md).
+///
+/// A fiscal year gets a derived Q4 only when a chain of three genuinely contiguous quarters
+/// (Q2.start == Q1.end, Q3.start == Q2.end) ends 80-100 days before the annual period's own
+/// end. facts::Point doesn't carry the annual period's own start, so this doesn't separately
+/// verify Q1.start lines up with it — but a contiguous chain landing just before the annual
+/// end is already a strong enough signal on its own: three unrelated quarters chaining
+/// end-to-start *and* landing in that exact window by coincidence is not a realistic risk.
+pub fn derive_q4(quarters: &[QuarterPoint], annual: &[facts::Point], metric: &Metric) -> Vec<QuarterPoint> {
+    if metric.per_share {
+        return Vec::new();
+    }
+    let by_end: BTreeMap<NaiveDate, &QuarterPoint> = quarters.iter().map(|q| (q.end, q)).collect();
+    let mut out = Vec::new();
+    for a in annual {
+        let Some((&q3_end, &q3)) =
+            by_end.range(..a.end).rev().find(|&(&end, _)| (80..=100).contains(&(a.end - end).num_days()))
+        else {
+            continue;
+        };
+        let Some(&q2) = by_end.get(&q3.start) else { continue };
+        let Some(&q1) = by_end.get(&q2.start) else { continue };
+        out.push(QuarterPoint {
+            start: q3_end,
+            end: a.end,
+            value: a.value - (q1.value + q2.value + q3.value),
+            unit: a.unit.clone(),
+            tag: a.tag.clone(),
+            filed: a.filed.clone(),
+            accn: a.accn.clone(),
+        });
+    }
+    out
+}
+
+/// One quarter-end observation of an Instant metric (only total_assets today): the balance
+/// reported at a 10-Q/10-K's own period end, used directly — no subtraction, no cumulative
+/// derivation (TASKS.md Q2: "総資産は四半期末の値をそのまま使う"). Unlike QuarterPoint, there
+/// is no `start` — an instant fact doesn't have one; whoever assembles the final quarterly
+/// table borrows one from a Duration metric's quarter sharing the same ending.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstantPoint {
+    pub end: NaiveDate,
+    pub value: f64,
+    pub unit: String,
+    pub tag: String,
+    pub filed: String,
+    pub accn: String,
+}
+
+/// All instant facts from 10-Q/10-K (a 10-K's own total_assets *is* Q4's value directly — the
+/// fiscal year-end balance is the fourth quarter's own ending balance, not something to derive).
+/// Grouped by end; a duplicate filing for the same end keeps only the latest-filed value.
+fn group_instant_facts(facts: &[Fact]) -> BTreeMap<NaiveDate, Obs> {
+    let mut raw: BTreeMap<NaiveDate, Vec<Obs>> = BTreeMap::new();
+    for f in facts {
+        if !QUARTER_FORMS.contains(&f.form.as_str()) || f.start.is_some() {
+            continue;
+        }
+        let Some(end) = parse_date(&f.end) else { continue };
+        raw.entry(end).or_default().push(Obs {
+            value: f.val,
+            filed: f.filed.clone(),
+            accn: f.accn.clone().unwrap_or_default(),
+        });
+    }
+    raw.into_iter()
+        .map(|(end, obs)| {
+            let mut winner = obs[0].clone();
+            for o in &obs[1..] {
+                if o.filed.as_str() > winner.filed.as_str() {
+                    winner = o.clone();
+                }
+            }
+            (end, winner)
+        })
+        .collect()
+}
+
+/// Unit selection for one concept's instant facts — same convention as facts::pick_unit /
+/// quarterly_series (most observations win, tie to latest end, tie to USD).
+fn instant_series(concept: &Concept) -> Option<(String, BTreeMap<NaiveDate, Obs>)> {
+    let mut keys: Vec<&String> = concept.units.keys().collect();
+    keys.sort();
+    let mut best: Option<(&str, BTreeMap<NaiveDate, Obs>)> = None;
+    for key in keys {
+        let series = group_instant_facts(&concept.units[key]);
+        if series.is_empty() {
+            continue;
+        }
+        best = Some(match best {
+            None => (key, series),
+            Some((bk, bs)) => {
+                let candidate_latest = *series.keys().next_back().unwrap();
+                let best_latest = *bs.keys().next_back().unwrap();
+                let better = series
+                    .len()
+                    .cmp(&bs.len())
+                    .then(candidate_latest.cmp(&best_latest))
+                    .then((key == "USD").cmp(&(bk == "USD")))
+                    .is_gt();
+                if better { (key, series) } else { (bk, bs) }
+            }
+        });
+    }
+    best.map(|(u, s)| (u.to_string(), s))
+}
+
+/// Merge an Instant metric's known tags into one quarter-end series: per period end, the first
+/// tag (in `metric.tags` priority order) that produced a value wins — same convention as
+/// facts::extract_priority / extract_quarterly.
+pub fn instant_quarterly(facts: &CompanyFacts, metric: &Metric) -> Vec<InstantPoint> {
+    let mut merged: BTreeMap<NaiveDate, InstantPoint> = BTreeMap::new();
+    let mut unit_seen: Option<String> = None;
+    for &(taxonomy, tag) in metric.tags {
+        let Some((unit, series)) = concept(facts, taxonomy, tag).and_then(instant_series) else {
+            continue;
+        };
+        if unit_seen.get_or_insert_with(|| unit.clone()) != &unit {
+            continue;
+        }
+        for (end, obs) in series {
+            merged.entry(end).or_insert(InstantPoint {
                 end,
                 value: obs.value,
                 unit: unit.clone(),
@@ -333,5 +469,204 @@ mod tests {
         let q2 = pts.iter().find(|p| p.end == NaiveDate::from_ymd_opt(2026, 6, 30).unwrap()).unwrap();
         assert_eq!(q2.tag, "SalesRevenueNet");
         assert_eq!(q2.value, 520.0);
+    }
+
+    fn instant_fact(end: &str, val: f64, form: &str, filed: &str, accn: &str) -> Fact {
+        Fact { start: None, end: end.to_string(), val, form: form.to_string(), filed: filed.to_string(), accn: Some(accn.to_string()) }
+    }
+
+    fn qp(start: &str, end: &str, value: f64) -> QuarterPoint {
+        QuarterPoint {
+            start: NaiveDate::parse_from_str(start, "%Y-%m-%d").unwrap(),
+            end: NaiveDate::parse_from_str(end, "%Y-%m-%d").unwrap(),
+            value,
+            unit: "USD".to_string(),
+            tag: "Revenues".to_string(),
+            filed: "2026-01-01".to_string(),
+            accn: "a".to_string(),
+        }
+    }
+
+    fn ann(end: &str, value: f64) -> facts::Point {
+        facts::Point {
+            end: NaiveDate::parse_from_str(end, "%Y-%m-%d").unwrap(),
+            value,
+            unit: "USD".to_string(),
+            taxonomy: "us-gaap".to_string(),
+            tag: "Revenues".to_string(),
+            filed: "2026-01-01".to_string(),
+            accn: "y1".to_string(),
+        }
+    }
+
+    /// Q4 = annual total minus three genuinely contiguous quarters (Q1.end == Q2.start,
+    /// Q2.end == Q3.start) ending 80-100 days before the annual end.
+    #[test]
+    fn derive_q4_computes_q4_from_contiguous_quarters() {
+        let quarters =
+            vec![qp("2025-01-01", "2025-03-31", 100.0), qp("2025-03-31", "2025-06-30", 110.0), qp("2025-06-30", "2025-09-30", 120.0)];
+        let annual = vec![ann("2025-12-31", 460.0)];
+        let q4 = derive_q4(&quarters, &annual, by_key("revenue").unwrap());
+        assert_eq!(q4.len(), 1);
+        assert_eq!(q4[0].start, NaiveDate::from_ymd_opt(2025, 9, 30).unwrap());
+        assert_eq!(q4[0].end, NaiveDate::from_ymd_opt(2025, 12, 31).unwrap());
+        assert_eq!(q4[0].value, 460.0 - (100.0 + 110.0 + 120.0));
+    }
+
+    /// Q4 EPS is never derived — a human decision (CLAUDE.md), not something this function
+    /// decides on its own metric by metric; it just defers to Metric::per_share.
+    #[test]
+    fn derive_q4_skips_per_share_metrics() {
+        let quarters =
+            vec![qp("2025-01-01", "2025-03-31", 1.0), qp("2025-03-31", "2025-06-30", 1.1), qp("2025-06-30", "2025-09-30", 1.2)];
+        let annual = vec![ann("2025-12-31", 4.6)];
+        assert!(derive_q4(&quarters, &annual, by_key("eps_diluted").unwrap()).is_empty());
+    }
+
+    /// Q2 is missing (a gap): Q1 and Q3 alone don't chain, so no Q4 is derived for that year —
+    /// better no data than a wrong number built from a broken chain.
+    #[test]
+    fn derive_q4_skips_a_fiscal_year_with_a_gap() {
+        let quarters = vec![qp("2025-01-01", "2025-03-31", 100.0), qp("2025-06-30", "2025-09-30", 120.0)];
+        let annual = vec![ann("2025-12-31", 460.0)];
+        assert!(derive_q4(&quarters, &annual, by_key("revenue").unwrap()).is_empty());
+    }
+
+    /// No quarter ends anywhere near 80-100 days before the annual end (the only quarter here
+    /// ends 9 months before it) — nothing to subtract, so no Q4.
+    #[test]
+    fn derive_q4_skips_when_no_quarter_precedes_annual_end_closely() {
+        let quarters = vec![qp("2025-01-01", "2025-03-31", 100.0)];
+        let annual = vec![ann("2025-12-31", 460.0)];
+        assert!(derive_q4(&quarters, &annual, by_key("revenue").unwrap()).is_empty());
+    }
+
+    /// Two fiscal years' worth of quarters and annuals, interleaved in the input slices: each
+    /// year's Q4 is derived independently from its own three quarters, not the other year's.
+    #[test]
+    fn derive_q4_handles_two_fiscal_years_independently() {
+        let quarters = vec![
+            qp("2024-01-01", "2024-03-31", 10.0),
+            qp("2024-03-31", "2024-06-30", 11.0),
+            qp("2024-06-30", "2024-09-30", 12.0),
+            qp("2025-01-01", "2025-03-31", 100.0),
+            qp("2025-03-31", "2025-06-30", 110.0),
+            qp("2025-06-30", "2025-09-30", 120.0),
+        ];
+        let annual = vec![ann("2024-12-31", 46.0), ann("2025-12-31", 460.0)];
+        let mut q4 = derive_q4(&quarters, &annual, by_key("revenue").unwrap());
+        q4.sort_by_key(|p| p.end);
+        assert_eq!(q4.len(), 2);
+        assert_eq!(q4[0].end, NaiveDate::from_ymd_opt(2024, 12, 31).unwrap());
+        assert_eq!(q4[0].value, 46.0 - (10.0 + 11.0 + 12.0));
+        assert_eq!(q4[1].end, NaiveDate::from_ymd_opt(2025, 12, 31).unwrap());
+        assert_eq!(q4[1].value, 460.0 - (100.0 + 110.0 + 120.0));
+    }
+
+    /// 10-Q and 10-K instant facts (no start) merge into one series; a 10-K's own total_assets
+    /// is used directly as that quarter's (Q4's) value, no subtraction involved.
+    #[test]
+    fn instant_quarterly_merges_10q_and_10k_facts() {
+        let mut facts: HashMap<String, HashMap<String, Concept>> = HashMap::new();
+        let mut us_gaap = HashMap::new();
+        us_gaap.insert(
+            "Assets".to_string(),
+            Concept {
+                label: None,
+                units: HashMap::from([(
+                    "USD".to_string(),
+                    vec![
+                        instant_fact("2025-03-31", 500.0, "10-Q", "2025-04-20", "a1"),
+                        instant_fact("2025-12-31", 600.0, "10-K", "2026-02-01", "a2"),
+                    ],
+                )]),
+            },
+        );
+        facts.insert("us-gaap".to_string(), us_gaap);
+        let cf = CompanyFacts { cik: None, entity_name: String::new(), facts };
+        let pts = instant_quarterly(&cf, by_key("total_assets").unwrap());
+        assert_eq!(pts.len(), 2);
+        assert!(pts.iter().any(|p| p.end == NaiveDate::from_ymd_opt(2025, 3, 31).unwrap() && p.value == 500.0));
+        assert!(pts.iter().any(|p| p.end == NaiveDate::from_ymd_opt(2025, 12, 31).unwrap() && p.value == 600.0));
+    }
+
+    /// A restated instant fact for the same ending keeps only the latest-filed value.
+    #[test]
+    fn instant_quarterly_latest_filed_wins_for_restated_end() {
+        let mut facts: HashMap<String, HashMap<String, Concept>> = HashMap::new();
+        let mut us_gaap = HashMap::new();
+        us_gaap.insert(
+            "Assets".to_string(),
+            Concept {
+                label: None,
+                units: HashMap::from([(
+                    "USD".to_string(),
+                    vec![
+                        instant_fact("2025-03-31", 500.0, "10-Q", "2025-04-20", "a1"),
+                        instant_fact("2025-03-31", 505.0, "10-Q/A", "2025-05-01", "a1b"),
+                    ],
+                )]),
+            },
+        );
+        facts.insert("us-gaap".to_string(), us_gaap);
+        let cf = CompanyFacts { cik: None, entity_name: String::new(), facts };
+        let pts = instant_quarterly(&cf, by_key("total_assets").unwrap());
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].value, 505.0);
+    }
+
+    /// A duration fact (has a start) is never picked up as an instant observation.
+    #[test]
+    fn instant_quarterly_excludes_duration_facts() {
+        let c = concept_with("USD", vec![fact("2025-01-01", "2025-03-31", 500.0, "10-Q", "2025-04-20", "a1")]);
+        assert!(instant_series(&c).is_none());
+    }
+
+    /// A form outside 10-Q/10-K is never a source of quarterly instant facts either.
+    #[test]
+    fn instant_quarterly_excludes_non_quarterly_forms() {
+        let c = Concept {
+            label: None,
+            units: HashMap::from([("USD".to_string(), vec![instant_fact("2025-03-31", 500.0, "8-K", "2025-04-20", "x1")])]),
+        };
+        assert!(instant_series(&c).is_none());
+    }
+
+    /// Tag-priority merge, same convention as extract_quarterly: the first tag with a value for
+    /// a given ending wins, and a later tag only fills in endings the first one didn't have.
+    #[test]
+    fn instant_quarterly_merges_by_tag_priority() {
+        let mut facts: HashMap<String, HashMap<String, Concept>> = HashMap::new();
+        let mut us_gaap = HashMap::new();
+        us_gaap.insert(
+            "Assets".to_string(),
+            Concept {
+                label: None,
+                units: HashMap::from([("USD".to_string(), vec![instant_fact("2025-03-31", 500.0, "10-Q", "2025-04-20", "a1")])]),
+            },
+        );
+        facts.insert("us-gaap".to_string(), us_gaap);
+        let mut ifrs = HashMap::new();
+        ifrs.insert(
+            "Assets".to_string(),
+            Concept {
+                label: None,
+                units: HashMap::from([(
+                    "USD".to_string(),
+                    vec![
+                        instant_fact("2025-03-31", 999.0, "10-Q", "2025-04-20", "b1"),
+                        instant_fact("2025-06-30", 550.0, "10-Q", "2025-07-20", "b2"),
+                    ],
+                )]),
+            },
+        );
+        facts.insert("ifrs-full".to_string(), ifrs);
+        let cf = CompanyFacts { cik: None, entity_name: String::new(), facts };
+        let pts = instant_quarterly(&cf, by_key("total_assets").unwrap());
+        assert_eq!(pts.len(), 2);
+        let q1 = pts.iter().find(|p| p.end == NaiveDate::from_ymd_opt(2025, 3, 31).unwrap()).unwrap();
+        assert_eq!(q1.value, 500.0, "us-gaap:Assets (first in the priority list) must win over ifrs-full:Assets");
+        let q2 = pts.iter().find(|p| p.end == NaiveDate::from_ymd_opt(2025, 6, 30).unwrap()).unwrap();
+        assert_eq!(q2.value, 550.0);
     }
 }
