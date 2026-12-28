@@ -469,6 +469,28 @@ nightly.yml の Release アップロードに meta.json を足した（ユーザ
   （コメントを、今後起きるのはこの変更より前に作られた古いリリースに対してだけ、という説明に
   直した）——今の nightly.yml 実行後は通らない分岐になるが、捨てずに後方互換として残す。
 
+Cloudflare Pages の「A project with this name already exists. [code: 8000002]」での失敗を
+直した（ユーザー指摘、2026-12-28）：
+- 原因：nightly.yml と deploy-site.yml それぞれに書いていた「`wrangler pages project list` で
+  無ければ作る」処理が、list と create の間に別の実行（nightly と deploy-site の競合、あるいは
+  同じ実行内の再試行）がプロジェクトを作ってしまう競合に弱く、create が 8000002（すでにある）を
+  返したときにそれをエラーとして扱っていた。
+- `scripts/deploy_pages.sh`（新規）に、プロジェクトの有無を確かめて無ければ作る処理と、
+  25MiB のファイルサイズ上限チェックをまとめ、nightly.yml と deploy-site.yml の両方から
+  `./scripts/deploy_pages.sh edgar-growth main site` として呼ぶように直した（同じ処理を
+  2か所に書かない）。create が exit 1 でも、出力に `code: 8000002` が含まれていればエラーに
+  せず続行し（それ以外のエラーでは exit する）、そのあと deploy はそのまま走る。
+  サイズチェックは `site/data/*` だけでなく、デプロイするディレクトリ（`site`）全体を
+  再帰的に見るよう広げた（Cloudflare の制限自体がデプロイする全ファイルに掛かるものなので、
+  以前の `site/data/*` 限定より正確）。
+  wrangler の呼び出しは、PATH に `wrangler` があればそれを直接使い（テストで偽の wrangler を
+  先頭に置けるように）、無ければ本番同様 `npx wrangler` にフォールバックする。
+- `scripts/test_deploy_pages.sh`（新規、`loop.sh` から呼ぶ、Cloudflare へは一切アクセスしない）：
+  PATH の先頭に置いた偽の `wrangler` で、(1) プロジェクトがすでにある、(2) 無い（作って
+  デプロイ）、(3) create が 8000002 を返す（エラーにせず続行）、(4) create がそれ以外のエラーを
+  返す（デプロイせずに止まる）、(5) 25MiB 以上のファイルがあれば wrangler を一度も呼ばずに
+  止まる、の5パターンを確認。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。

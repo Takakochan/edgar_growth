@@ -29,6 +29,11 @@ python3 -I -c "import duckdb" 2>/dev/null || {
 echo "== check_protected"
 ./scripts/test_check_protected.sh
 
+# ---- Cloudflare Pages へのデプロイ（scripts/deploy_pages.sh）自体のテスト。偽の wrangler を使うので
+# Cloudflare へは一切アクセスしない。
+echo "== deploy_pages"
+./scripts/test_deploy_pages.sh
+
 # ---- fixtures（対象企業の companyfacts JSON と ticker 表）
 if [ "${REFRESH:-0}" = 1 ] || [ ! -f "$FIX/company_tickers.json" ]; then
   for f in data/companyfacts.zip data/company_tickers.json; do
