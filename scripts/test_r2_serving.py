@@ -253,6 +253,7 @@ def check_queries_over_http(port: int, by_name: dict[str, Path], repo_root: Path
         "growth": "growth.parquet",
         "summary": "summary.parquet",
         "peers": "peers.parquet",
+        "quarterly": "quarterly.parquet",
     }
     for table, filename in table_files.items():
         f = by_name.get(filename)
