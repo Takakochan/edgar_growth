@@ -142,7 +142,16 @@ yoy_missing のうち 21,560 行は、前年同期の値が 0 だった（0 で�
 - 正解：tests/expected.csv の JPM 2025 revenue 182,447 百万ドル、tests/quarterly_expected.csv の JPM 2025Q3・Q4 revenue（人が書いた）。
 - 全社の取り込みは人が回す（SEC に触れる可能性があるため）。
 
-- [ ] R1：nightly.yml に concurrency を足して、nightly が同時に2つ動かないようにする。後から来たものは、前のものが終わるのを待つ（途中で止めない）。actionlint を通す。
+- [x] R1：nightly.yml に concurrency を足して、nightly が同時に2つ動かないようにする。後から来たものは、前のものが終わるのを待つ（途中で止めない）。actionlint を通す。
+  - 確認した結果、`concurrency: group: nightly-edgar / cancel-in-progress: false` は最初のコミット
+    （88296a1）の時点からすでに nightly.yml に入っていた。`cancel-in-progress: false` が
+    まさに「後から来たものは前のものを止めずに、終わるのを待つ（キャンセルしない）」という
+    GitHub Actions の挙動なので、要件は既に満たされている。コードの変更は不要。
+    `actionlint`（PyPI の `actionlint-py` が入れたバイナリを直接使用）で3つの workflow
+    （nightly.yml・ci.yml・deploy-site.yml）すべて exit 0 を確認。loop.sh exit 0、
+    check_protected.sh origin/main..HEAD exit 0 も確認。コード変更がないので、loop.sh の
+    中で actionlint を回す仕組みは作っていない（次に nightly.yml を変えるとき、必要なら
+    足す）。
 - [ ] R2：公開されていない XBRL を毎回取りに行かないようにする。取得に失敗したもの（404）を data/xbrl_cache/failed.csv に日付付きで記録し、30 日以内のものは取りに行かずに「skipped (known missing)」と数えて表示する。30 日を過ぎたら取りに行き直す。偽の取得の仕組みでテストする（SEC には触らない）。nightly の xbrl_cache のキャッシュに failed.csv も入ることを確かめる。
 - [ ] R3：銀行の売上を出す。まず RevenuesNetOfInterestExpense（報告ベースの純収益）のタグを使い、無ければ「純利息収益 + 非利息収益」（InterestIncomeExpenseNet + NoninterestIncome）で出す。BDC（投資会社）は GrossInvestmentIncomeOperating を使う。どの方法で出したかを記録する（あとで数えられるように）。loop.sh で JPM の正解3行が通ること。
 - [ ] R4 ⏸人の確認待ち：R3 で売上が新しく出るようになった会社の数を、方法ごとに数える仕組みを用意し、「人が全社の取り込みを回し直してください」と言って止まる。人が回したあと、方法ごとの会社数と、それぞれ5社ずつの例（会社名と金額）を報告する。
