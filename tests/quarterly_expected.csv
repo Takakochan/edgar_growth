@@ -22,3 +22,5 @@ JPM,2025-09-30,net_income,14390000000,5000000,JPMorgan 3Q25 release
 JPM,2025-09-30,eps,5.07,0.005,JPMorgan 3Q25 release
 JPM,2025-12-31,net_income,13000000000,50000000,JPMorgan 4Q25 release (derived)
 JPM,2025-12-31,eps,NULL,,Q4 EPS is left empty (human decision)
+JPM,2025-09-30,revenue,46400000000,50000000,JPMorgan 3Q25 release (reported basis; managed is 47.1B)
+JPM,2025-12-31,revenue,45800000000,50000000,JPMorgan 4Q25 8-K (reported basis; managed is 46.8B; derived)
