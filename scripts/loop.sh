@@ -107,6 +107,14 @@ python3 -I scripts/test_r2_serving.py data/loop_export
 r2_code=$?
 set -e
 
+# ---- TASKS.md Q0：四半期・TTM のテスト（まだ Q1〜Q4 が無いので、今は FAIL するのが正しい）。
+# これも FAIL でも下の verify は必ず回す（r2 serving と同じ形）。
+echo "== quarterly (TASKS.md Q0 — not implemented yet, expected to fail)"
+set +e
+python3 -I scripts/test_quarterly.py data/loop_export
+quarterly_code=$?
+set -e
+
 # ---- 判定
 echo "== verify"
 set +e
@@ -115,5 +123,6 @@ set +e
 code=$?
 set -e
 [ "$r2_code" -eq 0 ] || code=1
-echo "loop exit code: $code   (log: $LOG, r2 serving exit: $r2_code)"
+[ "$quarterly_code" -eq 0 ] || code=1
+echo "loop exit code: $code   (log: $LOG, r2 serving exit: $r2_code, quarterly exit: $quarterly_code)"
 exit $code
