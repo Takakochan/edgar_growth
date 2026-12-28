@@ -7,3 +7,6 @@ out/
 out_*/
 target/
 .claude/
+# Generated data, not source: copied in locally (README) or by nightly.yml before deploy.
+site/data/*.parquet
+site/data/meta.json

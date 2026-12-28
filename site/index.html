@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>edgar_growth — compare company growth</title>
+  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.min.css" />
+</head>
+<body>
+  <header>
+    <h1>Compare company growth</h1>
+    <p class="subtitle">Search a company, see it against up to 4 peers in the same industry.</p>
+  </header>
+
+  <main>
+    <section class="search-section">
+      <label for="search-input" class="visually-hidden">Search by ticker or company name</label>
+      <input id="search-input" type="text" placeholder="Search by ticker or company name…" autocomplete="off" />
+      <ul id="search-results" class="search-results"></ul>
+      <p id="status" class="status"></p>
+    </section>
+
+    <section class="selection-section">
+      <p id="industry-label" class="industry-label"></p>
+      <div id="company-chips" class="company-chips"></div>
+    </section>
+
+    <section class="table-section">
+      <table id="metrics-table" class="metrics-table"></table>
+    </section>
+
+    <section class="chart-section">
+      <div class="chart-controls">
+        <label for="metric-select">Metric</label>
+        <select id="metric-select"></select>
+        <div class="chart-mode-toggle" role="group" aria-label="Chart type">
+          <button type="button" id="mode-indexed" class="active">Indexed (base = 100)</button>
+          <button type="button" id="mode-yoy">Year-over-year (%)</button>
+        </div>
+      </div>
+      <div id="chart" class="chart"></div>
+      <p id="chart-caption" class="chart-caption"></p>
+    </section>
+  </main>
+
+  <footer>
+    <p id="meta-line" class="meta-line"></p>
+    <p class="source-line">Data: SEC EDGAR (companyfacts, submissions). Not investment advice.</p>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

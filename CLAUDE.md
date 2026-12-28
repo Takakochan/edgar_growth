@@ -249,6 +249,87 @@ revenue では LLM を使わない方針（上記「人が確認したこと」�
   追加。どちらの workflow も、範囲を正しく辿れるよう checkout を `fetch-depth: 0` にした。
 - CLAUDE.md の「守ること」に、このチェックの存在を1行足した。
 
+検索画面・段階1（データ）を足した（ユーザー指示、2026-12-28）：
+- `ingest --submissions <zip>` を追加（`src/submissions.rs`）。submissions.zip の中の、各社の
+  トップレベルの `CIK##########.json` だけを CIK で直接 `by_name` 探索して読む——
+  `CIK##########-submissions-001.json` のような続きファイルは名前を作ることすらしないので、
+  そもそも開かれない（`tests/fixtures/submissions/` に続きファイルのダミーを1つわざと混ぜて、
+  壊れた中身でも `cargo test`/`loop.sh` が通ることでこれを確かめている）。
+  `sic`・`sicDescription`・`exchanges`（複数可、`null` 混在あり）を読み、`exchanges` は
+  非空のものだけカンマ区切りにする（`Submission::exchange()`）。
+- `companies` テーブルに `sic`・`sic_description`・`exchange`（VARCHAR、`--submissions` 無し・
+  該当なしなら NULL）を追加。`companies.parquet` にも同じ3列を足した。
+- `peers` テーブルと `src/peers.rs` を追加：上場企業（`tickers` にある）で直近3年以内（厳密には
+  `CURRENT_DATE` から 1096 日以内。DuckDB は `DATE - INTERVAL 3 YEAR` を直接は解釈しないので
+  `date_diff('day', ...)` で書いた）に年次値がある会社ごとに、同じ4桁 SIC → 足りなければ
+  3桁 → 2桁の順に候補を広げ、その中で総資産の log 差が小さい順に最大4社を選ぶ
+  （`peers::compute_peers`、自分自身は候補から除外、総資産が無い・0以下の会社は候補にも対象にも
+  ならない）。列は cik, peer_cik, rank, level（sic4/sic3/sic2）, sic_used（実際にマッチした
+  SIC prefix）。`export` に `peers.parquet` を足した。
+- `verify` に `peer_self`（自分自身が peer に入っていないか）・`peer_sic`（peer の実際の SIC が
+  `level` の主張する範囲に本当に入っているか）を追加。
+- `tests/fixtures/submissions/` に5社分（AAPL 3571, MSFT 7372, WMT 5331, JPM 6021, TSM 3674）を
+  手書きで作成（SEC へはアクセスしていない）。5社とも SIC の先頭2桁まで互いに異なるため、
+  `loop.sh` の中では `peers` は意図的に0件になる——同業ペアが無い5社なので、widening の挙動
+  そのものは `src/peers.rs` のユニットテスト（4桁で足りる・3桁まで広げる・2桁まで広げる・
+  資産が無い候補/対象は除外・マッチが無ければ0件、の5パターン）と、`src/db.rs` の
+  `build_peers_links_same_sic_companies_by_asset_closeness`（同じ4桁 SIC の2社を実際に
+  DuckDB へ入れて確認）でカバーした。`verify` の2チェックも `src/verify.rs` の
+  `peer_checks_catch_self_peer_and_sic_mismatch` で、自己ペア1件・SIC不一致1件を手で
+  `peers` テーブルに入れて FAIL することを確認。
+- `loop.sh` は `tests/fixtures/submissions/CIK*.json` から `data/fixtures_submissions.zip` を
+  作り、ingest に `--submissions` で渡す（続きファイルのダミーもこの glob で一緒に zip に
+  入るが、上記の理由で無害）。`nightly.yml` は `data/submissions.zip` も SEC からダウンロード
+  し、本番 ingest に渡す。
+
+検索画面・段階2（画面）を足した（ユーザー指示、2026-12-28）：
+- `src/db.rs` に `write_meta()` を追加：`export` のたびに companies 件数と生成時刻（RFC3339）を
+  `meta.json` として export 先に書く。`ingest` の2箇所の `export_parquet` 呼び出しの直後に
+  呼ぶよう `src/main.rs` を直した。`loop.sh` の ingest に `--export data/loop_export` を足し、
+  実際の5社分の Parquet（companies/growth/summary/peers.parquet + meta.json）を毎回作る。
+- `site/`（ビルド不要の静的ページ）を新規作成：`index.html`・`style.css`・`app.js`・
+  `queries.js`。画面が使う SQL は全部 `queries.js` に集め（`search`・`company`・`peers`・
+  `metricsTable`・`series` の5本）、`app.js` は `{placeholder}` をプレーンな整数（CIK、
+  事前に `assertPlainInt` で検証）か、検索語を SQL 文字列リテラルとしてエスケープした
+  ものにしか置き換えない（自由入力がそのまま SQL に混ざる経路はこれしかなく、エスケープ済み）。
+  ブラウザ内の DuckDB-WASM（`@duckdb/duckdb-wasm@1.32.0`、jsDelivr の `+esm` 経由。`1.29.2` が
+  Snyk の言う侵害済みバージョンで npm から削除済みであることを `npm view` で直接確認した上で、
+  実在して nonflagged な最新安定版 1.32.0 に固定）が `site/data/*.parquet` を読む。グラフは
+  uPlot 1.6.32（1本だけ）。
+- 機能は指示通り：ティッカー／社名検索、1社選ぶと `peers` から同業最大4社を自動追加し
+  「Same industry: SIC ...」のラベルを出す、外す／足す（最大5社）、指標ごとの表（直近値＋通貨・
+  期末・YoY・5年CAGR、値がなければ "No data"）、選んだ指標の推移グラフ（最初の共通年を100とした
+  指数、または前年比の棒グラフに切替）、`meta.json` 由来の更新日表示、SEC EDGAR 出典と
+  「投資の助言ではない」の注記。
+- ハマった点（ブラウザで実際に動かして見つけた）：DuckDB-WASM が返す DATE 列（period_end /
+  latest_end）は "YYYY-MM-DD" 文字列ではなく、unwrap 後は epoch ミリ秒の数値として届く。
+  `String(value).slice(0,4)` で年を取り出していたコードは「1790380800000」のような値の先頭4桁
+  を誤って年として扱っていた（表の期末表示とグラフの年軸の両方が壊れていた）。`toDateStr`/
+  `toYear` ヘルパー（1e10 を閾値に「大きければミリ秒、そうでなければ日数」と判定）を追加して
+  直した。グラフの年軸ラベルも uPlot の既定の桁区切り表示（"2,008"）を素の数値表示に直した。
+  uPlot の棒グラフ（前年比モード）は複数系列を同じ x 位置に重ねて描く仕様で、2社以上選ぶと
+  手前の棒が奥の棒を隠すため、棒の塗りを半透明にして両方見えるようにした（枠線は不透明のまま）。
+  これらはブラウザで実際に動かして（`python3 -m http.server -d site`、loop.sh の
+  `data/loop_export` を `site/data` にコピー）見つけた。
+- `site/queries.js` の5本の SQL は、書き写さず同じファイルから正規表現で読み出して、
+  `loop.sh` が作った5社分の Parquet に対してそのまま実行するテスト
+  `scripts/test_site_queries.py`（Python の `duckdb` パッケージ）を追加し、`loop.sh` に
+  `== site queries` として組み込んだ（`peers` は5社とも業種が異なるため0件が正解——クエリが
+  エラーなく走ることだけを確認し、0件を失敗にしない）。
+- README に「Search screen (site/)」節を追加（手元で見る手順：`site/data` に Parquet と
+  meta.json をコピーして `python3 -m http.server -d site`）。
+- `nightly.yml` に Release の後段として Cloudflare Pages へのデプロイを追加：
+  `site/data` に Parquet と `meta.json` をコピーし、各ファイルが 25MiB 未満か確認してから
+  （超えていれば止める）、`wrangler pages project list --json` で `edgar-growth` プロジェクトの
+  有無を確認し、無ければ `wrangler pages project create --production-branch main` で作り、
+  `wrangler pages deploy site --project-name=edgar-growth --branch=main` でデプロイする
+  （`deploy` 単体でもプロジェクトは自動作成できるが、存在しない場合は対話プロンプトが出て
+  CI では失敗するため、先に確認・作成する方針にした——Cloudflare の公式ドキュメントで確認）。
+  必要な Secret `CLOUDFLARE_API_TOKEN`（Account / Cloudflare Pages / Edit 権限）・
+  `CLOUDFLARE_ACCOUNT_ID` を README に追記。
+- `.gitignore` に `site/data/*.parquet`・`site/data/meta.json` を追加（`data/` と同様、
+  生成物でありコミットしない）。
+
 人が確認したこと：
 - TSM の 20-F は IASB 版の IFRS、決算発表は TIFRS。純利益と EPS は 20-F のほうが約1%低い。
   expected.csv の TSM の正解は 20-F の値で書く。

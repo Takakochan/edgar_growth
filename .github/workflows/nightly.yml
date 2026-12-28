@@ -71,6 +71,9 @@ jobs:
           sleep 1
           curl -fsSL --retry 3 -A "$SEC_USER_AGENT" -o data/company_tickers.json \
             https://www.sec.gov/files/company_tickers.json
+          sleep 1
+          curl -fsSL --retry 3 -A "$SEC_USER_AGENT" -o data/submissions.zip \
+            https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip
           ls -lh data
 
       # Gate on the same thing a human would run locally before trusting this code: loop.sh
@@ -94,6 +97,7 @@ jobs:
           ./target/release/edgar_growth ingest \
             --zip data/companyfacts.zip \
             --tickers data/company_tickers.json \
+            --submissions data/submissions.zip \
             --db data/edgar.duckdb \
             --tag-map tag_map.csv \
             --export out \
@@ -120,7 +124,7 @@ jobs:
             echo
             echo '```'
             grep -E \
-              '^(pass 1:|skip reasons:|  [0-9]+: |  e\.g\. |  [a-z_]+: asked LLM|xbrl:|LLM:|LLM disabled|asking )' \
+              '^(pass 1:|skip reasons:|  [0-9]+: |  e\.g\. |  [a-z_]+: asked LLM|xbrl:|LLM:|LLM disabled|asking |peers:)' \
               data/ingest.log || echo "(no summary lines found — see the Ingest step log)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -147,3 +151,31 @@ jobs:
           gh release view data-latest >/dev/null 2>&1 || \
             gh release create data-latest --title "Latest EDGAR data" --notes "Rebuilt nightly from SEC companyfacts.zip"
           gh release upload data-latest out/*.parquet --clobber
+
+      - name: Prepare site/data
+        run: |
+          mkdir -p site/data
+          cp out/*.parquet out/meta.json site/data/
+          # Cloudflare Pages' Direct Upload limit is 25 MiB per file.
+          limit=$((25 * 1024 * 1024))
+          for f in site/data/*; do
+            size=$(stat -c%s "$f")
+            if [ "$size" -ge "$limit" ]; then
+              echo "refusing to deploy: $f is $size bytes, at or over the 25 MiB Cloudflare Pages per-file limit"
+              exit 1
+            fi
+          done
+          ls -lh site/data
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # `pages deploy` can create a missing project too, but only by prompting interactively
+          # (no flag to skip that), which fails with no TTY in CI — so create it first, here,
+          # only if it doesn't already exist.
+          if ! npx wrangler pages project list --json | jq -e '.[] | select(.name == "edgar-growth")' >/dev/null; then
+            npx wrangler pages project create edgar-growth --production-branch main
+          fi
+          npx wrangler pages deploy site --project-name=edgar-growth --branch=main

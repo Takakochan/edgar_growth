@@ -1,0 +1,4 @@
+not valid json — a continuation file like this must never be opened by `submissions::load`,
+which only ever looks up the exact "CIK##########.json" name. Present here on purpose, so the
+dev loop's own submissions.zip proves that: if ingest ever started reading continuation files,
+this would break it immediately.

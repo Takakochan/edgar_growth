@@ -41,6 +41,12 @@ fi
 rm -f data/fixtures.zip
 (cd "$FIX" && zip -q ../../data/fixtures.zip CIK*.json)
 
+# submissions.zip のテスト用（5社分のみ、手書き・SEC へはアクセスしない。REFRESH では作り直さない）。
+# CIK0000320193-submissions-001.json という続きファイルもわざと含める：ingest が実在の
+# CIK##########.json だけを読み、これを絶対に開かないことを確かめるため。
+rm -f data/fixtures_submissions.zip
+(cd "$FIX/submissions" && zip -q ../../../data/fixtures_submissions.zip CIK*.json)
+
 # ---- テストとビルド
 echo "== cargo test"
 cargo test --release -q
@@ -52,8 +58,14 @@ echo "== ingest"
 cp tag_map.csv data/tag_map_loop.csv
 env -u NEBIUS_API_KEY ./target/release/edgar_growth ingest \
   --zip data/fixtures.zip --tickers "$FIX/company_tickers.json" \
+  --submissions data/fixtures_submissions.zip \
   --db data/loop.duckdb --tag-map data/tag_map_loop.csv \
-  --xbrl-cache "$FIX/xbrl" --xbrl-offline
+  --xbrl-cache "$FIX/xbrl" --xbrl-offline \
+  --export data/loop_export
+
+# ---- 画面の SQL（site/queries.js）を、いま作った5社分の Parquet に対して実行してみる
+echo "== site queries"
+python3 -I scripts/test_site_queries.py data/loop_export
 
 # ---- 判定
 echo "== verify"

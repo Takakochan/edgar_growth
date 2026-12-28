@@ -1,6 +1,7 @@
 //! DuckDB storage. The database is rebuilt from companyfacts.zip on every run
 //! (everything in it is reproducible); only tag_map.csv is carried between runs.
 
+use crate::peers::{self, CompanyInfo};
 use anyhow::{Context, Result};
 use duckdb::{Connection, params};
 use serde::Deserialize;
@@ -16,7 +17,8 @@ pub fn create(path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(path)?;
     conn.execute_batch(
-        "CREATE TABLE companies (cik BIGINT, name VARCHAR, latest_annual_filed VARCHAR, latest_annual_end VARCHAR, latest_annual_accn VARCHAR);
+        "CREATE TABLE companies (cik BIGINT, name VARCHAR, latest_annual_filed VARCHAR, latest_annual_end VARCHAR, latest_annual_accn VARCHAR,
+             sic VARCHAR, sic_description VARCHAR, exchange VARCHAR);
          CREATE TABLE tickers (ticker VARCHAR, cik BIGINT, title VARCHAR);
          CREATE TABLE facts_stage (
              cik BIGINT, metric VARCHAR, period_end VARCHAR, value DOUBLE, unit VARCHAR,
@@ -94,15 +96,71 @@ pub fn finalize(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Builds the `peers` table: for every listed company with a recent (within 3 years) annual
+/// value, up to 4 same-industry peers ranked by closeness of total assets (`peers::compute_peers`
+/// — see there for the SIC-widening and asset-ranking rules). Must run after `finalize` (needs
+/// the `summary` view) and after `companies.sic` is populated (needs `--submissions` at ingest).
+/// Returns the number of peer rows written.
+pub fn build_peers(conn: &Connection) -> Result<usize> {
+    conn.execute_batch("CREATE TABLE peers (cik BIGINT, peer_cik BIGINT, rank INTEGER, level VARCHAR, sic_used VARCHAR);")?;
+
+    let mut stmt = conn.prepare(
+        "SELECT c.cik, coalesce(c.sic, ''), s.latest_value,
+                EXISTS (SELECT 1 FROM tickers t WHERE t.cik = c.cik) AS listed,
+                EXISTS (SELECT 1 FROM facts_annual f WHERE f.cik = c.cik
+                        AND date_diff('day', f.period_end, CURRENT_DATE) <= 1096) AS recent
+         FROM companies c
+         LEFT JOIN summary s ON s.cik = c.cik AND s.metric = 'total_assets'
+         WHERE c.sic IS NOT NULL AND c.sic <> ''",
+    )?;
+    let rows: Vec<(u64, String, Option<f64>, bool, bool)> = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+
+    let pool: Vec<CompanyInfo> =
+        rows.iter().map(|(cik, sic, assets, ..)| CompanyInfo { cik: *cik, sic: sic.clone(), assets: *assets }).collect();
+    let targets: Vec<CompanyInfo> = rows
+        .iter()
+        .filter(|(_, _, _, listed, recent)| *listed && *recent)
+        .map(|(cik, sic, assets, ..)| CompanyInfo { cik: *cik, sic: sic.clone(), assets: *assets })
+        .collect();
+
+    let peer_rows = peers::compute_peers(&targets, &pool);
+    let mut app = conn.appender("peers")?;
+    for p in &peer_rows {
+        app.append_row(params![p.cik as i64, p.peer_cik as i64, p.rank, p.level, p.sic_used])?;
+    }
+    app.flush()?;
+    Ok(peer_rows.len())
+}
+
 pub fn export_parquet(conn: &Connection, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let d = dir.display().to_string().replace('\'', "''");
     conn.execute_batch(&format!(
         "COPY (SELECT * FROM growth ORDER BY cik, metric, period_end) TO '{d}/growth.parquet' (FORMAT PARQUET);
          COPY (SELECT * FROM summary ORDER BY cik, metric) TO '{d}/summary.parquet' (FORMAT PARQUET);
-         COPY (SELECT t.ticker, c.cik, c.name FROM companies c LEFT JOIN tickers t ON t.cik = c.cik
-               ORDER BY c.cik, t.ticker) TO '{d}/companies.parquet' (FORMAT PARQUET);"
+         COPY (SELECT t.ticker, c.cik, c.name, c.sic, c.sic_description, c.exchange FROM companies c
+               LEFT JOIN tickers t ON t.cik = c.cik
+               ORDER BY c.cik, t.ticker) TO '{d}/companies.parquet' (FORMAT PARQUET);
+         COPY (SELECT * FROM peers ORDER BY cik, rank) TO '{d}/peers.parquet' (FORMAT PARQUET);"
     ))?;
+    Ok(())
+}
+
+/// Writes `meta.json` (the site's "data as of" line): when this export was generated, and how
+/// many companies it covers. `generated_at` is this call's wall-clock time (not any date held in
+/// the data) in RFC 3339, UTC.
+pub fn write_meta(conn: &Connection, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let company_count: i64 = conn.query_row("SELECT count(*) FROM companies", [], |r| r.get(0))?;
+    let meta = serde_json::json!({
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "company_count": company_count,
+    });
+    std::fs::write(dir.join("meta.json"), serde_json::to_string_pretty(&meta)?)?;
     Ok(())
 }
 
@@ -195,6 +253,83 @@ mod tests {
         drop(conn);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("duckdb.wal"));
+    }
+
+    /// End-to-end `build_peers`: two listed companies, same 4-digit SIC, each with a recent
+    /// `total_assets` value — each must get exactly one peer row, pointing at the other, at
+    /// `level = "sic4"`. Exercises the real SQL (recency via `date_diff`, the `summary` join
+    /// for assets, the `tickers` join for "listed"), not just `peers::compute_peers` in
+    /// isolation (already covered by its own unit tests in `src/peers.rs`).
+    #[test]
+    fn build_peers_links_same_sic_companies_by_asset_closeness() {
+        let path = std::env::temp_dir().join(format!("edgar_db_peers_test_{}.duckdb", std::process::id()));
+        let conn = create(&path).unwrap();
+        let recent_end = (chrono::Utc::now().date_naive() - chrono::Duration::days(100)).to_string();
+        conn.execute_batch(
+            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, '3571', 'x', 'Nasdaq');
+             INSERT INTO companies VALUES (2, 'B', NULL, NULL, NULL, '3571', 'x', 'Nasdaq');
+             INSERT INTO tickers VALUES ('AAA', 1, 'A');
+             INSERT INTO tickers VALUES ('BBB', 2, 'B');",
+        )
+        .unwrap();
+        {
+            let mut app = conn.appender("facts_stage").unwrap();
+            app.append_row(params![
+                1i64, "total_assets", recent_end, 1000.0, "USD", "us-gaap", "Assets", recent_end, "a1", "priority"
+            ])
+            .unwrap();
+            app.append_row(params![
+                2i64, "total_assets", recent_end, 1100.0, "USD", "us-gaap", "Assets", recent_end, "b1", "priority"
+            ])
+            .unwrap();
+            app.flush().unwrap();
+        }
+        finalize(&conn).unwrap();
+        let n = build_peers(&conn).unwrap();
+        assert_eq!(n, 2, "each of the 2 companies gets exactly 1 peer: the other");
+
+        let rows: Vec<(i64, i64, i32, String, String)> = conn
+            .prepare("SELECT cik, peer_cik, rank, level, sic_used FROM peers ORDER BY cik")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![(1, 2, 1, "sic4".to_string(), "3571".to_string()), (2, 1, 1, "sic4".to_string(), "3571".to_string())]
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("duckdb.wal"));
+    }
+
+    /// `write_meta` must report the real company count and a `generated_at` that actually
+    /// parses as RFC 3339 — the site's "data as of" line reads both straight from this file.
+    #[test]
+    fn write_meta_reports_company_count_and_a_parseable_timestamp() {
+        let path = std::env::temp_dir().join(format!("edgar_meta_test_{}.duckdb", std::process::id()));
+        let conn = create(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO companies VALUES (1, 'A', NULL, NULL, NULL, NULL, NULL, NULL);
+             INSERT INTO companies VALUES (2, 'B', NULL, NULL, NULL, NULL, NULL, NULL);
+             INSERT INTO companies VALUES (3, 'C', NULL, NULL, NULL, NULL, NULL, NULL);",
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("edgar_meta_test_dir_{}", std::process::id()));
+        write_meta(&conn, &dir).unwrap();
+        let text = std::fs::read_to_string(dir.join("meta.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["company_count"], 3);
+        let ts = v["generated_at"].as_str().unwrap();
+        chrono::DateTime::parse_from_rfc3339(ts).unwrap_or_else(|e| panic!("not RFC 3339: {ts} ({e})"));
+
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("duckdb.wal"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `read_ticker_map` is the DB-free half of `load_tickers` — `llm-eval --out` uses it to

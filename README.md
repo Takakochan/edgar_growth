@@ -16,6 +16,11 @@ Nebius Token Factory fallback for companies whose XBRL tags aren't in the built-
 3. **Pass 2** — re-read only the companies that got a new tag.
 4. **Views** — `growth` (YoY per year) and `summary` (latest value, 5-year CAGR), exported
    to `growth.parquet`, `summary.parquet`, `companies.parquet`.
+5. **Peers** — with `--submissions submissions.zip` (SEC's bulk per-company filing index), each
+   company's `sic`/`sic_description`/`exchange` are added to `companies`. For every listed
+   company with an annual value in the last 3 years, up to 4 same-industry peers are picked
+   (same 4-digit SIC, widening to 3 then 2 digits only as far as needed to find 4) and ranked by
+   closeness of total assets (`src/peers.rs`) — written to `peers.parquet`.
 
 Everything except `tag_map.csv` is rebuilt from scratch each run.
 
@@ -40,13 +45,16 @@ curl -A "Your Name you@example.com" -o data/companyfacts.zip \
   https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip
 curl -A "Your Name you@example.com" -o data/company_tickers.json \
   https://www.sec.gov/files/company_tickers.json
+curl -A "Your Name you@example.com" -o data/submissions.zip \
+  https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip
 
 # dry run: no API key → lists what it would ask
 cargo run --release -- ingest --zip data/companyfacts.zip --tickers data/company_tickers.json \
   --export out --limit 500
 
 NEBIUS_API_KEY=... cargo run --release -- ingest --zip data/companyfacts.zip \
-  --tickers data/company_tickers.json --export out --llm-limit 100
+  --tickers data/company_tickers.json --submissions data/submissions.zip \
+  --export out --llm-limit 100
 
 cargo run --release -- report AAPL
 ```
@@ -72,6 +80,28 @@ dev loop never needs `SEC_USER_AGENT` and never reaches the network.
 `ingest`'s last line reports how many companies this covered: `xbrl: N from SEC, M from cache,
 K failed`.
 
+## Search screen (site/)
+
+`site/` is a static, no-build-step page (`index.html`, `app.js`, `style.css`) that reads
+`site/data/*.parquet` with DuckDB-WASM in the browser — search a company, compare it against up
+to 4 same-industry peers (from the `peers` table), see a metrics table and an indexed-to-100 or
+year-over-year chart (uPlot). All the SQL it runs lives in `site/queries.js`; `scripts/loop.sh`
+runs that same SQL (via `scripts/test_site_queries.py`, using the Python `duckdb` package)
+against the 5-company Parquet export it already produces, so a broken query fails the dev loop.
+
+To look at it locally:
+
+```bash
+# after a real ingest with --export (see "Local use" above), or after ./scripts/loop.sh:
+mkdir -p site/data
+cp out/*.parquet site/data/        # or data/loop_export/*.parquet for the 5 test companies
+cp out/meta.json site/data/        # same directory loop.sh / ingest wrote to
+python3 -m http.server -d site
+```
+
+Then open `http://localhost:8000/`. `site/data/*.parquet` and `site/data/meta.json` are
+generated output, not committed (see `.gitignore`).
+
 ## GitHub Actions setup
 
 `.github/workflows/nightly.yml` runs nightly (and on manual dispatch):
@@ -88,12 +118,17 @@ K failed`.
    (`$GITHUB_STEP_SUMMARY`).
 5. Commits `tag_map.csv` if it changed, and uploads the exported Parquet files to the
    `data-latest` release.
+6. Copies the exported Parquet and `meta.json` into `site/data`, refuses to continue if any file
+   there is at or over Cloudflare Pages' 25 MiB per-file limit, then deploys `site/` to Cloudflare
+   Pages (creating the `edgar-growth` project first if it doesn't exist yet).
 
 Setup:
 
 1. Repository secrets: `SEC_USER_AGENT` (e.g. `Takako Kunugi you@example.com`, used for every
-   SEC request including the XBRL instance-document fetches) and `NEBIUS_API_KEY` (the LLM
-   fallback; CI never sets this for `loop.sh`, only for the real `ingest` step).
+   SEC request including the XBRL instance-document fetches), `NEBIUS_API_KEY` (the LLM
+   fallback; CI never sets this for `loop.sh`, only for the real `ingest` step), and
+   `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` (for the Cloudflare Pages deploy step — the
+   token needs Account / Cloudflare Pages / Edit permission).
 2. Settings → Actions → General → Workflow permissions: **Read and write** (the workflow also
    declares `permissions: contents: write` itself, to commit `tag_map.csv` and upload release
    assets).
@@ -102,9 +137,10 @@ Setup:
 
 Outputs: `tag_map.csv` committed to the repo, Parquet files on the `data-latest` release.
 
-`tests/fixtures/` (companyfacts JSON for the `tests/expected.csv` companies, plus TSM's XBRL
-instance document under `tests/fixtures/xbrl/`) is committed rather than rebuilt in CI — it's
-32 MB, under the 50 MB line for "just commit it". If it ever grows past that, rebuild the
-companyfacts JSON from a freshly-downloaded `data/companyfacts.zip` with
-`REFRESH=1 ./scripts/loop.sh` (the XBRL instance document still needs committing separately —
-`loop.sh`'s own rebuild only covers the companyfacts JSON).
+`tests/fixtures/` (companyfacts JSON for the `tests/expected.csv` companies, TSM's XBRL instance
+document under `tests/fixtures/xbrl/`, and 5 small hand-written submissions.json files under
+`tests/fixtures/submissions/`) is committed rather than rebuilt in CI — it's 32 MB, under the
+50 MB line for "just commit it". If it ever grows past that, rebuild the companyfacts JSON from
+a freshly-downloaded `data/companyfacts.zip` with `REFRESH=1 ./scripts/loop.sh` (the XBRL
+instance document and the submissions fixtures still need committing separately — `loop.sh`'s
+own rebuild only covers the companyfacts JSON).

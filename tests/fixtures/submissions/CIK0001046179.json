@@ -1,0 +1,10 @@
+{
+  "cik": "1046179",
+  "entityType": "operating",
+  "sic": "3674",
+  "sicDescription": "Semiconductors & Related Devices",
+  "name": "TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD",
+  "tickers": ["TSM"],
+  "exchanges": ["NYSE"],
+  "filings": {"recent": {"accessionNumber": []}, "files": []}
+}

@@ -11,6 +11,8 @@ mod db;
 mod facts;
 mod llm;
 mod metrics;
+mod peers;
+mod submissions;
 mod tagmap;
 mod verify;
 mod xbrl;
@@ -100,6 +102,10 @@ struct IngestArgs {
     /// company_tickers.json from sec.gov (enables ticker search and prioritises listed companies).
     #[arg(long)]
     tickers: Option<PathBuf>,
+    /// submissions.zip from sec.gov: adds sic/sic_description/exchange to `companies`, used to
+    /// build the `peers` table. Without it, those columns stay empty and `peers` is empty too.
+    #[arg(long)]
+    submissions: Option<PathBuf>,
     #[arg(long, default_value = "data/edgar.duckdb")]
     db: PathBuf,
     #[arg(long, default_value = "tag_map.csv")]
@@ -228,6 +234,7 @@ fn ingest(a: IngestArgs) -> Result<()> {
     let mut llm_disabled_none: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut fetcher: Option<xbrl::Fetcher> = None;
     let (mut xbrl_cached, mut xbrl_fetched, mut xbrl_failed) = (0usize, 0usize, 0usize);
+    let mut sub_archive = a.submissions.as_ref().map(|p| submissions::open(p)).transpose()?;
     {
         let mut facts_app = conn.appender("facts_stage")?;
         let mut comp_app = conn.appender("companies")?;
@@ -290,8 +297,15 @@ fn ingest(a: IngestArgs) -> Result<()> {
                     }
                 }
             }
+            // SIC/exchange come from submissions.zip, keyed by the same CIK — not from
+            // companyfacts, which never carries them.
+            let sub = sub_archive.as_mut().and_then(|ar| submissions::load(ar, cik));
+            let sic = sub.as_ref().and_then(|s| s.sic.clone()).filter(|s| !s.is_empty());
+            let sic_description = sub.as_ref().and_then(|s| s.sic_description.clone()).filter(|s| !s.is_empty());
+            let exchange = sub.as_ref().map(|s| s.exchange()).filter(|s| !s.is_empty());
             comp_app.append_row(params![
-                cik as i64, f.entity_name, la.filed, la.end.map(|d| d.to_string()), la.accn
+                cik as i64, f.entity_name, la.filed, la.end.map(|d| d.to_string()), la.accn,
+                sic, sic_description, exchange
             ])?;
 
             for (mi, m) in METRICS.iter().enumerate() {
@@ -349,8 +363,11 @@ fn ingest(a: IngestArgs) -> Result<()> {
         dump_jobs(path, &jobs, &tickers)?;
         eprintln!("dumped {} jobs to {} (LLM not called)", jobs.len(), path.display());
         db::finalize(&conn)?;
+        let peers_built = db::build_peers(&conn)?;
+        eprintln!("peers: {peers_built} rows");
         if let Some(dir) = &a.export {
             db::export_parquet(&conn, dir)?;
+            db::write_meta(&conn, dir)?;
             eprintln!("exported Parquet to {}", dir.display());
         }
         eprintln!("xbrl: {xbrl_fetched} from SEC, {xbrl_cached} from cache, {xbrl_failed} failed");
@@ -425,8 +442,11 @@ fn ingest(a: IngestArgs) -> Result<()> {
     }
 
     db::finalize(&conn)?;
+    let peers_built = db::build_peers(&conn)?;
+    eprintln!("peers: {peers_built} rows");
     if let Some(dir) = &a.export {
         db::export_parquet(&conn, dir)?;
+        db::write_meta(&conn, dir)?;
         eprintln!("exported Parquet to {}", dir.display());
     }
     eprintln!("xbrl: {xbrl_fetched} from SEC, {xbrl_cached} from cache, {xbrl_failed} failed");

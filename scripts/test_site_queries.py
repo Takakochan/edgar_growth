@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""site/queries.js の SQL (the search screen's queries) を、loop.sh が作った5社分の
+Parquet エクスポート（companies/growth/summary/peers.parquet）に対して実際に実行する。
+SQL は site/queries.js から読む——ここに書き写さない（コードが変わったらテストも自動で追従する）。
+
+  python3 -I scripts/test_site_queries.py <export-dir>
+"""
+
+import re
+import sys
+from pathlib import Path
+
+import duckdb
+
+QUERY_PATTERN = re.compile(r"(\w+):\s*`([\s\S]*?)`")
+
+# loop.sh's fixture companies (tests/fixtures/, tests/fixtures/submissions/).
+AAPL_CIK = 320193
+MSFT_CIK = 789019
+
+
+def load_queries(path: Path) -> dict[str, str]:
+    text = path.read_text(encoding="utf-8")
+    return {m.group(1): m.group(2) for m in QUERY_PATTERN.finditer(text)}
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: test_site_queries.py <export-dir>", file=sys.stderr)
+        return 2
+    export_dir = Path(sys.argv[1])
+    repo_root = Path(__file__).resolve().parent.parent
+    queries = load_queries(repo_root / "site" / "queries.js")
+
+    expected_keys = {"search", "company", "peers", "metricsTable", "series"}
+    missing = expected_keys - queries.keys()
+    if missing:
+        print(f"FAIL: site/queries.js is missing quer{'y' if len(missing) == 1 else 'ies'}: {sorted(missing)}", file=sys.stderr)
+        return 1
+
+    con = duckdb.connect()
+    for name in ("companies", "growth", "summary", "peers"):
+        p = export_dir / f"{name}.parquet"
+        if not p.exists():
+            print(f"FAIL: missing {p} — did ingest run with --export?", file=sys.stderr)
+            return 2
+        con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet('{p.as_posix()}')")
+
+    # (name, filled SQL, whether a 0-row result counts as a failure)
+    checks = [
+        ("search", queries["search"].replace("{q}", "AAPL"), True),
+        ("company", queries["company"].replace("{cik}", str(AAPL_CIK)), True),
+        # peers is legitimately empty here: the 5 fixture companies differ even at the 2-digit
+        # SIC level by design (CLAUDE.md) — this only checks the query itself runs cleanly.
+        ("peers", queries["peers"].replace("{cik}", str(AAPL_CIK)), False),
+        ("metricsTable", queries["metricsTable"].replace("{ciks}", f"{AAPL_CIK},{MSFT_CIK}"), True),
+        ("series", queries["series"].replace("{metric}", "revenue").replace("{ciks}", f"{AAPL_CIK},{MSFT_CIK}"), True),
+    ]
+
+    failed = 0
+    for name, sql, rows_required in checks:
+        try:
+            rows = con.execute(sql).fetchall()
+        except Exception as e:  # noqa: BLE001 - report every failure the same way, then keep going
+            print(f"FAIL  {name}: {e}", file=sys.stderr)
+            failed += 1
+            continue
+        if rows_required and not rows:
+            print(f"FAIL  {name}: expected at least one row, got 0", file=sys.stderr)
+            failed += 1
+        else:
+            print(f"ok    {name}: {len(rows)} rows")
+
+    if failed:
+        print(f"site queries: {failed} failed", file=sys.stderr)
+        return 1
+    print("site queries: all ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

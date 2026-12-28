@@ -1,0 +1,10 @@
+{
+  "cik": "104169",
+  "entityType": "operating",
+  "sic": "5331",
+  "sicDescription": "Retail-Variety Stores",
+  "name": "Walmart Inc.",
+  "tickers": ["WMT"],
+  "exchanges": ["NYSE"],
+  "filings": {"recent": {"accessionNumber": []}, "files": []}
+}

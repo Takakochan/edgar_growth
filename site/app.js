@@ -1,0 +1,388 @@
+// edgar_growth search screen. No build step: this file and uPlot/duckdb-wasm are loaded
+// straight from a CDN by index.html. All SQL lives in queries.js (see its header comment for
+// why {placeholder} substitution is safe here instead of real bound parameters).
+import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/+esm";
+import uPlot from "https://cdn.jsdelivr.net/npm/uplot@1.6.32/+esm";
+import { QUERIES } from "./queries.js";
+
+const METRICS = ["revenue", "net_income", "operating_income", "operating_cash_flow", "eps_diluted", "total_assets"];
+const METRIC_LABELS = {
+  revenue: "Revenue",
+  net_income: "Net income",
+  operating_income: "Operating income",
+  operating_cash_flow: "Operating cash flow",
+  eps_diluted: "Diluted EPS",
+  total_assets: "Total assets",
+};
+const MAX_COMPANIES = 5;
+
+// ---- DuckDB-WASM setup --------------------------------------------------
+
+async function loadDatabase() {
+  const bundles = duckdb.getJsDelivrBundles();
+  const bundle = await duckdb.selectBundle(bundles);
+  const worker = await duckdb.createWorker(bundle.mainWorker);
+  const logger = new duckdb.ConsoleLogger(duckdb.LogLevel.WARNING);
+  const db = new duckdb.AsyncDuckDB(logger, worker);
+  await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+  const conn = await db.connect();
+  for (const name of ["companies", "growth", "summary", "peers"]) {
+    const url = new URL(`data/${name}.parquet`, document.baseURI).toString();
+    const buf = await (await fetch(url)).arrayBuffer();
+    await db.registerFileBuffer(`${name}.parquet`, new Uint8Array(buf));
+    await conn.query(`CREATE VIEW ${name} AS SELECT * FROM read_parquet('${name}.parquet')`);
+  }
+  return conn;
+}
+
+/// Fills a query template from queries.js. `params.cik`/`ciks` must already be validated
+/// integers (see callers); `params.q` is a free-text search string, escaped here as a SQL
+/// string literal (doubled single quotes) before substitution — the one placeholder that isn't
+/// a pre-validated integer.
+function fill(template, params) {
+  let sql = template;
+  for (const [key, value] of Object.entries(params)) {
+    sql = sql.replaceAll(`{${key}}`, String(value));
+  }
+  return sql;
+}
+
+function escapeSqlString(s) {
+  return s.replace(/'/g, "''");
+}
+
+/// Converts an Arrow query result into plain JS objects, turning DuckDB BIGINT (which
+/// arrives as a JS BigInt) into a Number — every cik here is well under Number.MAX_SAFE_INTEGER.
+function rowsOf(result) {
+  return result.toArray().map((row) => {
+    const obj = row.toJSON ? row.toJSON() : { ...row };
+    for (const k of Object.keys(obj)) {
+      if (typeof obj[k] === "bigint") obj[k] = Number(obj[k]);
+    }
+    return obj;
+  });
+}
+
+/// DuckDB DATE columns (period_end, latest_end) arrive through Arrow as an epoch-millisecond
+/// number (not a "YYYY-MM-DD" string) once `rowsOf` has unwrapped the row — large enough
+/// (> 1e10) that it's unambiguous versus a hypothetical days-since-epoch encoding, which for any
+/// real date would be nowhere near that big.
+function toDateStr(v) {
+  if (v === null || v === undefined) return "";
+  if (v instanceof Date) return v.toISOString().slice(0, 10);
+  if (typeof v === "number") return new Date(v > 1e10 ? v : v * 86400000).toISOString().slice(0, 10);
+  return String(v).slice(0, 10);
+}
+function toYear(v) {
+  const s = toDateStr(v);
+  return s ? Number(s.slice(0, 4)) : NaN;
+}
+
+function assertPlainInt(n, what) {
+  if (!Number.isInteger(n) || n < 0) throw new Error(`${what} must be a non-negative integer, got ${n}`);
+  return n;
+}
+
+// ---- App state ------------------------------------------------------------
+
+let conn;
+/** Selected companies, in display order: [{cik, name, ticker}], up to MAX_COMPANIES. */
+let selected = [];
+/** cik -> {level, sic_used} for companies added as a peer suggestion (for the small badge). */
+let peerInfo = new Map();
+let currentMetric = "revenue";
+let chartMode = "indexed"; // "indexed" | "yoy"
+let chart = null;
+
+const el = (id) => document.getElementById(id);
+
+// ---- Search -----------------------------------------------------------
+
+async function runSearch(q) {
+  const resultsEl = el("search-results");
+  resultsEl.innerHTML = "";
+  if (!q.trim()) return;
+  const sql = fill(QUERIES.search, { q: escapeSqlString(q.trim()) });
+  const rows = rowsOf(await conn.query(sql));
+  for (const r of rows) {
+    const li = document.createElement("li");
+    li.className = "search-result";
+    li.textContent = `${r.ticker} — ${r.name}`;
+    li.addEventListener("click", () => selectCompany(r));
+    resultsEl.appendChild(li);
+  }
+}
+
+async function selectCompany(row) {
+  const cik = assertPlainInt(row.cik, "cik");
+  el("search-results").innerHTML = "";
+  el("search-input").value = "";
+  if (selected.some((c) => c.cik === cik)) return;
+  if (selected.length >= MAX_COMPANIES) return;
+
+  const isFirst = selected.length === 0;
+  selected.push({ cik, name: row.name, ticker: row.ticker });
+
+  if (isFirst) {
+    // The anchor company: auto-fill up to 4 peers.
+    const peerRows = rowsOf(await conn.query(fill(QUERIES.peers, { cik })));
+    for (const p of peerRows) {
+      if (selected.length >= MAX_COMPANIES) break;
+      const peerCik = assertPlainInt(p.cik, "peer cik");
+      selected.push({ cik: peerCik, name: p.name, ticker: p.ticker });
+      peerInfo.set(peerCik, { level: p.level, sic_used: p.sic_used });
+    }
+    await showIndustryLabel(cik);
+  }
+  await refresh();
+}
+
+function removeCompany(cik) {
+  selected = selected.filter((c) => c.cik !== cik);
+  peerInfo.delete(cik);
+  refresh();
+}
+
+async function showIndustryLabel(anchorCik) {
+  const rows = rowsOf(await conn.query(fill(QUERIES.company, { cik: anchorCik })));
+  const labelEl = el("industry-label");
+  if (rows.length === 0 || !rows[0].sic) {
+    labelEl.textContent = "";
+    return;
+  }
+  const { sic, sic_description } = rows[0];
+  labelEl.textContent = `Same industry: SIC ${sic}${sic_description ? " " + sic_description : ""}`;
+}
+
+// ---- Rendering ----------------------------------------------------------
+
+function renderChips() {
+  const chipsEl = el("company-chips");
+  chipsEl.innerHTML = "";
+  for (const c of selected) {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    const info = peerInfo.get(c.cik);
+    const badge = info && info.level !== "sic4" ? ` <small class="chip-note">(broader industry match)</small>` : "";
+    chip.innerHTML = `${c.ticker ? c.ticker + " — " : ""}${c.name}${badge} <button type="button" aria-label="Remove ${c.name}">&times;</button>`;
+    chip.querySelector("button").addEventListener("click", () => removeCompany(c.cik));
+    chipsEl.appendChild(chip);
+  }
+}
+
+const fmtValue = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
+const fmtPct = (v) => (v === null || v === undefined ? "—" : `${v >= 0 ? "+" : ""}${(v * 100).toFixed(1)}%`);
+
+async function renderTable() {
+  const tableEl = el("metrics-table");
+  tableEl.innerHTML = "";
+  if (selected.length === 0) return;
+
+  const ciks = selected.map((c) => assertPlainInt(c.cik, "cik"));
+  const rows = rowsOf(await conn.query(fill(QUERIES.metricsTable, { ciks: ciks.join(",") })));
+  const byCikMetric = new Map(rows.map((r) => [`${r.cik}|${r.metric}`, r]));
+
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  headRow.innerHTML = "<th>Metric</th>" + selected.map((c) => `<th>${c.ticker || c.name}</th>`).join("");
+  thead.appendChild(headRow);
+  tableEl.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const metric of METRICS) {
+    const tr = document.createElement("tr");
+    let html = `<th scope="row">${METRIC_LABELS[metric]}</th>`;
+    for (const c of selected) {
+      const r = byCikMetric.get(`${c.cik}|${metric}`);
+      if (!r || r.latest_value === null || r.latest_value === undefined) {
+        html += `<td class="no-data">No data</td>`;
+        continue;
+      }
+      html += `<td>
+        <div class="cell-value">${fmtValue.format(r.latest_value)} ${r.unit || ""}</div>
+        <div class="cell-detail">${toDateStr(r.latest_end)}</div>
+        <div class="cell-detail">YoY ${fmtPct(r.yoy)}</div>
+        <div class="cell-detail">5y CAGR ${fmtPct(r.cagr_5y)}</div>
+      </td>`;
+    }
+    tr.innerHTML = html;
+    tbody.appendChild(tr);
+  }
+  tableEl.appendChild(tbody);
+}
+
+/// Builds the indexed-to-100 series: finds the first year every selected company has data for
+/// (falling back, if no single year is common to all, to each company's own first year — noted
+/// in the caption) and scales each company's values to that base = 100.
+function buildIndexedSeries(rowsByCik) {
+  const yearsByCik = new Map();
+  for (const [cik, rows] of rowsByCik) {
+    yearsByCik.set(cik, new Set(rows.map((r) => toYear(r.period_end))));
+  }
+  let commonYears = null;
+  for (const years of yearsByCik.values()) {
+    commonYears = commonYears === null ? years : new Set([...commonYears].filter((y) => years.has(y)));
+  }
+  const hasCommon = commonYears && commonYears.size > 0;
+
+  const series = new Map(); // cik -> [{year, indexed}]
+  let caption = "";
+  for (const [cik, rows] of rowsByCik) {
+    if (rows.length === 0) continue;
+    const baseYear = hasCommon ? Math.min(...commonYears) : toYear(rows[0].period_end);
+    const base = rows.find((r) => toYear(r.period_end) === baseYear) ?? rows[0];
+    if (!base || !(base.value > 0)) continue;
+    series.set(
+      cik,
+      rows.map((r) => ({ year: toYear(r.period_end), indexed: (r.value / base.value) * 100 })),
+    );
+  }
+  if (!hasCommon) {
+    caption = "No single year is common to every selected company — each company is indexed to its own first available year instead.";
+  }
+  return { series, caption };
+}
+
+async function renderChart() {
+  const chartEl = el("chart");
+  const captionEl = el("chart-caption");
+  chartEl.innerHTML = "";
+  captionEl.textContent = "";
+  if (selected.length === 0) return;
+
+  const ciks = selected.map((c) => assertPlainInt(c.cik, "cik"));
+  const rows = rowsOf(await conn.query(fill(QUERIES.series, { metric: currentMetric, ciks: ciks.join(",") })));
+  const rowsByCik = new Map(selected.map((c) => [c.cik, rows.filter((r) => r.cik === c.cik)]));
+
+  let uplotData, uplotSeries, title;
+  if (chartMode === "yoy") {
+    const years = [...new Set(rows.map((r) => toYear(r.period_end)))].sort((a, b) => a - b);
+    const xs = years;
+    const ys = selected.map((c) => {
+      const byYear = new Map(rowsByCik.get(c.cik).map((r) => [toYear(r.period_end), r.yoy]));
+      return years.map((y) => (byYear.has(y) ? byYear.get(y) * 100 : null));
+    });
+    uplotData = [xs, ...ys];
+    // uPlot's bars plugin draws every series at the same x position (no built-in side-by-side
+    // grouping), so with more than one company selected the bars stack on top of each other —
+    // a translucent fill keeps bars behind the frontmost one visible instead of fully hidden.
+    const barPaths = uPlot.paths.bars({ size: [0.6, 100] });
+    uplotSeries = [
+      {},
+      ...selected.map((c, i) => ({
+        label: c.ticker || c.name,
+        stroke: palette(i),
+        fill: paletteAlpha(i, selected.length > 1 ? 0.55 : 1),
+        paths: barPaths,
+      })),
+    ];
+    title = `${METRIC_LABELS[currentMetric]} — year-over-year change (%)`;
+  } else {
+    const { series, caption } = buildIndexedSeries(rowsByCik);
+    captionEl.textContent = caption;
+    const years = [...new Set([...series.values()].flatMap((pts) => pts.map((p) => p.year)))].sort((a, b) => a - b);
+    const ys = selected.map((c) => {
+      const byYear = new Map((series.get(c.cik) ?? []).map((p) => [p.year, p.indexed]));
+      return years.map((y) => (byYear.has(y) ? byYear.get(y) : null));
+    });
+    uplotData = [years, ...ys];
+    uplotSeries = [{}, ...selected.map((c, i) => ({ label: c.ticker || c.name, stroke: palette(i), width: 2 }))];
+    title = `${METRIC_LABELS[currentMetric]} — indexed to 100 at first common year`;
+  }
+
+  if (chart) chart.destroy();
+  const width = Math.max(320, chartEl.clientWidth || 600);
+  chart = new uPlot(
+    {
+      width,
+      height: 320,
+      title,
+      series: uplotSeries,
+      scales: { x: { time: false } },
+      axes: [{ values: (_u, splits) => splits.map((y) => String(y)) }, {}],
+    },
+    uplotData,
+    chartEl,
+  );
+}
+
+const PALETTE = [
+  [37, 99, 235],
+  [220, 38, 38],
+  [5, 150, 105],
+  [217, 119, 6],
+  [124, 58, 237],
+];
+function palette(i) {
+  const [r, g, b] = PALETTE[i % PALETTE.length];
+  return `rgb(${r}, ${g}, ${b})`;
+}
+function paletteAlpha(i, alpha) {
+  const [r, g, b] = PALETTE[i % PALETTE.length];
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+async function refresh() {
+  renderChips();
+  await renderTable();
+  await renderChart();
+}
+
+// ---- meta.json ------------------------------------------------------------
+
+async function loadMeta() {
+  try {
+    const res = await fetch(new URL("data/meta.json", document.baseURI));
+    if (!res.ok) return;
+    const meta = await res.json();
+    const date = new Date(meta.generated_at);
+    el("meta-line").textContent = `Data updated ${date.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })} · ${meta.company_count.toLocaleString()} companies`;
+  } catch {
+    // meta.json is informational only — the page still works without it.
+  }
+}
+
+// ---- Wiring ---------------------------------------------------------------
+
+async function main() {
+  el("status").textContent = "Loading data…";
+  conn = await loadDatabase();
+  el("status").textContent = "";
+  loadMeta();
+
+  let debounceTimer = null;
+  el("search-input").addEventListener("input", (e) => {
+    clearTimeout(debounceTimer);
+    const q = e.target.value;
+    debounceTimer = setTimeout(() => runSearch(q), 150);
+  });
+
+  const metricSelect = el("metric-select");
+  for (const m of METRICS) {
+    const opt = document.createElement("option");
+    opt.value = m;
+    opt.textContent = METRIC_LABELS[m];
+    metricSelect.appendChild(opt);
+  }
+  metricSelect.value = currentMetric;
+  metricSelect.addEventListener("change", () => {
+    currentMetric = metricSelect.value;
+    renderChart();
+  });
+
+  el("mode-indexed").addEventListener("click", () => setChartMode("indexed"));
+  el("mode-yoy").addEventListener("click", () => setChartMode("yoy"));
+}
+
+function setChartMode(mode) {
+  chartMode = mode;
+  el("mode-indexed").classList.toggle("active", mode === "indexed");
+  el("mode-yoy").classList.toggle("active", mode === "yoy");
+  renderChart();
+}
+
+main().catch((err) => {
+  console.error(err);
+  el("status").textContent = `Failed to load: ${err.message}`;
+});

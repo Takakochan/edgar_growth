@@ -1,0 +1,10 @@
+{
+  "cik": "19617",
+  "entityType": "operating",
+  "sic": "6021",
+  "sicDescription": "National Commercial Banks",
+  "name": "JPMORGAN CHASE & CO",
+  "tickers": ["JPM"],
+  "exchanges": ["NYSE"],
+  "filings": {"recent": {"accessionNumber": []}, "files": []}
+}
