@@ -364,7 +364,7 @@ def main() -> int:
                     f"--persist-to={persist_dir}",
                     f"--port={port}",
                     "--local-protocol=http",
-                    f"--compatibility-date={date.today().isoformat()}",
+                    "--compatibility-date=2026-12-28",
                 ],
                 cwd=scratch_root,
                 stdout=log_f,
